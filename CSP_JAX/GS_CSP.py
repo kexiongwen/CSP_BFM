@@ -16,26 +16,16 @@ Prior (eq. 6 of the paper):
     pi_h = sum_{l<=h} omega_l,  omega_l = v_l prod_{m<l} (1 - v_m),
     v_l ~ Be(1, alpha) iid,  v_H = 1 (truncation),  sigma_j^2 ~ IG(a_sigma, b_sigma).
 
-Orchestrates one full sweep of the sampler by calling, in order
-(each step is an exact full conditional -- Algorithm 1 reordered into
-a fixed cyclic scan, which leaves the invariant distribution
-unchanged):
+One sweep follows Algorithm 1 and the authors' R implementation:
 
-    1. eta_sample    : eta_i | B, Omega, x_i              (Alg. 1, step 3)
-    2. shrinkage     : z_h, v_l, theta_h | B, V           (Alg. 1, steps 4-7)
-    3. sigma2_sample : sigma_j^2 | X_{.j}, B_j, eta       (Alg. 1, step 2)
-    4. B_sample      : B_j | X_{.j}, eta, theta, sigma_j^2 (Alg. 1, step 1)
+    1. B_sample      : loadings given previous scores and variances
+    2. sigma2_sample : noise variances given new loadings and previous scores
+    3. eta_sample    : scores given new loadings and noise variances
+    4. shrinkage     : allocations given new loadings and previous weights,
+                       followed by stick updates and column variances
 
-Chain structure: the Markov state carried between sweeps is
-(B, sigma2, V) -- the CSP stick V is genuine sampler state, unlike
-the L_{1/2} shrinkage block, which regenerates fully from B.  The
-eta / z / theta blocks are marginal-then-conditional draws given the
-state and are not carried.  z is integrated out of the state via eq.
-(8) and theta is a deterministic function of (z, B).  Because z is
-drawn against the PRE-update B while the kept B is the post-update
-draw, the recorded H* chain and B chain are offset by half a sweep:
-each marginal law is the exact posterior, but (B[s], H*[s]) pairs are
-not synchronous joint posterior draws -- summarize them separately.
+H* counts the slab allocations sampled from the loadings of the same sweep.
+The final scores, column scales and stick come from the last completed sweep.
 
 This is Algorithm 1 of the paper (fixed truncation H).  Algorithm 2
 (adaptive tuning of H) is not ported; with the paper's default alpha
@@ -45,10 +35,10 @@ is typically enough (see Section 3.3 and Table 1 of the paper).
 JAX engineering (ported from GS_LH_JAX):
 * Single precision (float32) throughout: X is coerced on entry and
   every module derives its dtype from it.
-* Randomness is explicit: `seed` seeds one jax.random.PRNGKey split
-  into one key per sweep up front (plus an initialization key and one
-  extra child for the final partial sweep); the same seed reproduces
-  the same chain bit-exactly.
+* Official and hierarchical-prior starts use `init_seed` independently
+  of the sweep seed. Spectral-varimax uses `init_seed` for surplus
+  columns and a separate child of the Gibbs key for its initial
+  conditional draws.
 * The chain is executed as jax.lax.scan over the sweep keys, in
   chunks of at most _CHUNK sweeps (bounded by a device-memory cap):
   each chunk is ONE compiled XLA While loop with no Python dispatch
@@ -69,6 +59,8 @@ Implementation: JAX-based, functional style.
 import os
 import time
 import warnings
+from numbers import Integral
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -76,10 +68,11 @@ import numpy as np
 
 from .B_sample import B_sample
 from .eta_sample import eta_sample
-from .shrinkage import make_log_t_constant, shrinkage
+from .shrinkage import _log_omega, make_log_t_constant, shrinkage
 from .Sigma2_sample import sigma2_sample
+from ._spectral import spectral_seeds
 
-__all__ = ["GS_CSP", "Initialization"]
+__all__ = ["GS_CSP"]
 
 _F32 = jnp.float32
 _EPS = jnp.finfo(_F32).eps
@@ -92,112 +85,102 @@ _CHUNK = 500
 _CHUNK_BYTES = 256 * 2 ** 20
 
 
-def Initialization(X: jax.Array, r: int) -> tuple[jax.Array, float]:
-    r"""Principal-factor initialization for (B, sigma2).
+class _State(NamedTuple):
+    B: jax.Array       # (p, H)
+    sigma2: jax.Array  # (p,)
+    eta: jax.Array     # (H, n)
+    D: jax.Array       # (H,) column standard deviations
+    V: jax.Array       # (H,) stick fractions; last is a placeholder
+    Z: jax.Array       # (H,) zero-based allocation labels
 
-    Eigen-decomposition of the sample covariance (X is assumed
-    column-centered, as the model has zero mean): with
-    M = X.T / sqrt(n - 1), M M^T = X^T X / (n - 1) = Sigma_hat, and
-    eigenvalues s_i^2 of Sigma_hat (descending),
 
-        sigma2_hat = mean of the trailing eigenvalues {s_i^2}_{i > r},
-        B0         = U_r diag( sqrt(s_1^2 - sigma2_hat, ...) ),
+def _initial_stick(key, H, alpha):
+    """Draw a truncated CSP stick; the last weight is the remaining mass."""
+    v = jax.random.beta(key, 1.0, alpha, shape=(H - 1,), dtype=_F32)
+    return jnp.concatenate([jnp.clip(v, _EPS, 1.0 - _EPS), jnp.zeros((1,), _F32)])
 
-    so that B0 B0^T is the rank-r PSD approximation of
-    Sigma_hat - sigma2_hat I (the factor model decomposes
-    Sigma = B B^T + Omega at initialization).
 
-    Implementation notes:
-    * the top-r eigenpairs come from one jnp.linalg.eigh of the p x p
-      covariance -- deterministic and exact, and this runs ONCE per
-      chain;
-    * the trailing sum uses the exact trace identity
-      sum_{i > r} s_i^2 = tr(Sigma_hat) - sum_{i <= r} s_i^2, with
-      denominator min(n - 1, p) - r: column-centered X has rank at
-      most min(n - 1, p), so this is exactly the number of trailing
-      eigenvalues that can be nonzero;
-    * s_i^2 - sigma2_hat is floored at 0: top-r components below the
-      noise floor initialize to a zero column instead of NaN.
+def _initialization_key(init_seed):
+    if (isinstance(init_seed, (bool, np.bool_))
+            or not isinstance(init_seed, Integral) or init_seed < 0):
+        raise ValueError(f"init_seed must be a nonnegative integer, got {init_seed!r}")
+    # SeedSequence consumes all bits of the seed. A separate namespace keeps
+    # this stream independent of the sweep keys even when the seed values match.
+    seed_sequence = np.random.SeedSequence(int(init_seed), spawn_key=(0x43535049,))
+    seed_words = seed_sequence.generate_state(2)
+    return jax.random.fold_in(jax.random.PRNGKey(seed_words[0]), seed_words[1])
 
-    Parameters
-    ----------
-    X : array-like, shape (n, p)
-        Column-centered data matrix.
-    r : int
-        Number of leading factors, 1 <= r <= min(n, p) - 2.  For the
-        CSP model take r <= H - 1: at most H - 1 factors can be
-        active, as the Hth column is spiked by construction.
 
-    Returns
-    -------
-    B0 : jnp.ndarray, shape (p, r), float32
-        Initial loading matrix.
-    sigma2_hat : float
-        Noise-floor variance estimate (broadcast to (p,) by the
-        caller for the initial Omega diagonal).
-    """
-    X = jnp.asarray(X, dtype=_F32)
+def _official_initial_state(X, H, init_seed):
+    """Authors' R starting values at the caller's fixed truncation."""
     n, p = X.shape
-    if not 1 <= r <= min(n, p) - 2:
-        raise ValueError(
-            f"r must be in [1, min(n, p) - 2] = [1, {min(n, p) - 2}], got {r}"
+    k_B, k_eta = jax.random.split(_initialization_key(init_seed))
+    # With weights 1/H, split l takes 1/(H-l+1) of the remaining stick
+    # (one-based l). _log_omega assigns the entire residual to the last label.
+    v = 1.0 / jnp.arange(H, 1, -1, dtype=_F32)
+    state = _State(
+        B=jax.random.normal(k_B, (p, H), dtype=_F32),
+        sigma2=jnp.ones((p,), dtype=_F32),
+        eta=jax.random.normal(k_eta, (H, n), dtype=_F32),
+        D=jnp.ones((H,), dtype=_F32),
+        V=jnp.concatenate([v, jnp.zeros((1,), dtype=_F32)]),
+        Z=jnp.full((H,), H - 1, dtype=jnp.int32),
+    )
+    info = {"method": "official", "seed": int(init_seed), "initial_active_factors": H - 1}
+    return state, info
+
+
+def _prior_initial_state(X, H, alpha, a_theta, b_theta, theta_inf,
+                         a_sigma, b_sigma, init_seed):
+    """Draw the latent quantities from their priors, then B conditional on X."""
+    key = _initialization_key(init_seed)
+    k_eta, k_v, k_z, k_theta, k_sigma2, k_B = jax.random.split(key, 6)
+
+    n, p = X.shape
+    eta = jax.random.normal(k_eta, (H, n), dtype=_F32)
+    V = _initial_stick(k_v, H, alpha)
+    z = jax.random.categorical(k_z, _log_omega(V), shape=(H,)).astype(jnp.int32)
+    active = z > jnp.arange(H)
+    slab = b_theta / jax.random.gamma(k_theta, a_theta, (H,), dtype=_F32)
+    theta = jnp.where(active, slab, theta_inf)
+    sigma2 = b_sigma / jax.random.gamma(k_sigma2, a_sigma, (p,), dtype=_F32)
+
+    valid_theta = jnp.all(jnp.isfinite(theta) & (theta > 0))
+    valid_sigma2 = jnp.all(jnp.isfinite(sigma2) & (sigma2 > 0))
+    if not bool(jnp.isfinite(V).all() & valid_theta & valid_sigma2):
+        raise FloatingPointError(
+            "prior initialization produced an invalid stick or variance in float32"
         )
-
-    M = X.T / jnp.sqrt(jnp.asarray(n - 1, dtype=_F32))  # (p, n)
-    C = M @ M.T                                          # sample cov (p, p)
-    evals, evecs = jnp.linalg.eigh(C)                    # ascending order
-
-    # top-r eigenpairs, descending
-    s2 = evals[::-1][:r]
-    U = evecs[:, ::-1][:, :r]
-
-    # mean trailing eigenvalue (trace identity for the discarded
-    # spectrum; exactly min(n - 1, p) - r trailing eigenvalues can be
-    # nonzero for column-centered X)
-    tail = jnp.trace(C) - s2.sum()
-    sigma2_hat = jnp.maximum(tail / (min(n - 1, p) - r), 0.0)
-
-    B0 = U * jnp.sqrt(jnp.maximum(s2 - sigma2_hat, 0.0))[None, :]
-    # The eigen-computation above squares X in float32 with no scaling:
-    # finite input with |x| ~ 1e19 makes x^2 unrepresentable and yields a
-    # non-finite s2 / sigma2_hat (rarely, eigh itself can also fail to
-    # converge).  Surface that HERE as an actionable ValueError instead of
-    # letting the non-finite B0 trip the driver's per-chunk audit, whose
-    # message targets internal numerical anomalies.
-    if not (bool(jnp.isfinite(s2).all()) and bool(jnp.isfinite(sigma2_hat))):
-        raise ValueError(
-            "non-finite principal-factor initialization: the float32 sample "
-            "covariance of X overflowed (|X| too large; x^2 must stay within "
-            "float32 range) or the eigensolver failed.  Rescale the data "
-            "(the factor model is scale-covariant: B scales linearly, "
-            "sigma2 quadratically) and retry"
+    D = jnp.sqrt(theta)
+    B = B_sample(k_B, X, D, eta, sigma2)
+    if not bool(jnp.isfinite(B).all()):
+        raise FloatingPointError(
+            "prior initialization produced non-finite conditional loadings in float32"
         )
-    return B0, float(sigma2_hat)
+    info = {
+        "method": "prior",
+        "seed": int(init_seed),
+        "initial_active_factors": int(active.sum()),
+    }
+    return _State(B, sigma2, eta, D, V, z), info
 
 
 def _sweep(state, key, X, alpha, a_theta, b_theta, theta_inf, constant,
            a_sigma, b_sigma):
-    """One full Gibbs sweep: eta -> shrinkage -> sigma2 -> B.
+    """One full Gibbs sweep in the authors' order.
 
     Scalar hyperparameters are traced, so changing them does not
     trigger recompilation.  This stays UN-jitted: it is compiled
     inline into the scan runners below.
     """
-    B, sigma2, V = state
-    k_eta, k_sh, k_s2, k_B = jax.random.split(key, 4)
-    # 1. latent factors
+    k_B, k_s2, k_eta, k_sh = jax.random.split(key, 4)
+    B = B_sample(k_B, X, state.D, state.eta, state.sigma2)
+    sigma2 = sigma2_sample(k_s2, X, B, state.eta, a_sigma, b_sigma)
     eta = eta_sample(k_eta, X, B, sigma2)
-    # 2. CSP shrinkage: z, v, theta (D = sqrt(theta_h) prior stds)
-    D, V, Z = shrinkage(k_sh, B, V, alpha, a_theta, b_theta, theta_inf,
+    D, V, Z = shrinkage(k_sh, B, state.V, alpha, a_theta, b_theta, theta_inf,
                         constant)
-    # 3. idiosyncratic variances
-    sigma2 = sigma2_sample(k_s2, X, B, eta, a_sigma, b_sigma)
-    # 4. loading matrix
-    B = B_sample(k_B, X, D, eta, sigma2)
-    # active factors; z was drawn given the pre-update B, so H* lags the
-    # returned B by half a sweep (marginal law is exact -- module docs)
     h_star = (Z > jnp.arange(Z.shape[0])).sum()
-    return (B, sigma2, V), (B, sigma2, h_star)
+    return _State(B, sigma2, eta, D[0], V, Z), (B, sigma2, h_star)
 
 
 def _run_burn_impl(state, keys, X, alpha, a_theta, b_theta, theta_inf,
@@ -252,7 +235,7 @@ def _audit_host(arrs: tuple[np.ndarray, ...], upto: int) -> None:
     """
     if not all(np.isfinite(a).all() for a in arrs):
         raise FloatingPointError(
-            f"non-finite state (B or sigma2) detected in the chunk ending "
+            f"non-finite sampler state detected in the chunk ending "
             f"at sweep {upto}; the chain is numerically contaminated and "
             "must be discarded. This should not happen (all systems are "
             "I + PSD by construction) -- please report the data and "
@@ -263,17 +246,19 @@ def _audit_host(arrs: tuple[np.ndarray, ...], upto: int) -> None:
 def GS_CSP(
     X: jax.Array,
     H: int,
-    alpha: float = 4.0,
+    alpha: float = 5.0,
     a_theta: float = 2.0,
     b_theta: float = 2.0,
     theta_inf: float = 0.05,
     a_sigma: float = 1.0,
-    b_sigma: float = 1.0,
-    n_iter: int = 2000,
-    burn_in: int = 1000,
-    thin: int = 1,
+    b_sigma: float = 0.3,
+    n_iter: int = 20000,
+    burn_in: int = 10000,
+    thin: int = 10,
     seed: int | None = None,
     verbose: bool = True,
+    init_seed: int = 2026,
+    initialization: str = "official",
 ) -> dict:
     r"""Gibbs sampler for the Bayesian factor model with the cumulative
     shrinkage process prior (JAX, float32).
@@ -282,22 +267,18 @@ def GS_CSP(
     columns (v_H = 1), each sweep updating (all exact full
     conditionals):
 
-        1. eta    ~ pi(eta | B, sigma2, X)                [eta_sample]
-        2. z, v, theta ~ pi(z, v, theta | B, V)           [shrinkage;
-                    V is chain state; D = sqrt(theta_h)]
-        3. sigma2 ~ pi(sigma2 | B, eta, X)                [sigma2_sample]
-        4. B      ~ pi(B | eta, sigma2, D, X)             [B_sample]
+        1. B      ~ pi(B | eta, sigma2, D, X)             [B_sample]
+        2. sigma2 ~ pi(sigma2 | B, eta, X)                [sigma2_sample]
+        3. eta    ~ pi(eta | B, sigma2, X)                [eta_sample]
+        4. z given B and V; v given z; theta given z and B [shrinkage]
 
     Parameters
     ----------
     X : array-like, shape (n, p)
-        Column-centered data matrix, coerced to float32.  Must be
-        finite: NaN and inf entries (including float64 values that
-        overflow float32) raise ValueError.  Extreme but finite scales
-        also fail loudly: the float32 sample covariance in the
-        initialization requires x^2 representable (|X| beyond roughly
-        1e18 overflows); a non-finite initialization raises ValueError
-        asking for a rescale (see Initialization).
+        Column-centered data matrix, coerced to float32.  It must be
+        finite, with n >= 2 and p >= 1. The spectral-varimax option
+        additionally requires nonzero variation in every column after
+        coercion and at least one resolved singular direction.
     H : int
         Truncation index of the loading matrix (number of columns);
         integer >= 2.  At most H - 1 factors can be active, since the
@@ -306,7 +287,7 @@ def GS_CSP(
         typically enough (Section 3.3); H > p + 1 issues a
         RuntimeWarning.  E(pi_H) via eq. (2) of the paper can be
         monitored to check that H is large enough.
-    alpha : float, default 4.0
+    alpha : float, default 5.0
         CSP concentration parameter (must be > 0): the prior expected
         number of active factors in the infinite process, before
         truncation.  The paper used 5.
@@ -323,17 +304,24 @@ def GS_CSP(
         0.05.
     a_sigma, b_sigma : float
         Inverse-gamma hyperparameters of sigma_j^2; both > 0.
-        Defaults (1, 1); the paper used (1, 0.3)
+        Defaults (1, 0.3), following the paper's simulations
         (Bhattacharya & Dunson, 2011).
     n_iter, burn_in, thin : int
         Total sweeps, discarded initial sweeps, and keep-every-thin.
+        Defaults are 20000, 10000 and 10, retaining 1000 draws.
     seed : int or None
-        Seed for jax.random.PRNGKey.  None draws a random seed.  The
-        same seed (on the same backend) reproduces the same chain
-        bit-exactly, including eta_last / D_last / V_last.
+        Seed for jax.random.PRNGKey.  None draws a random seed.  With
+        fixed initialization, the same seed (on the same backend)
+        reproduces the chain bit-exactly, including eta_last / D_last /
+        V_last.
     verbose : bool
         Print progress about every 10% of the sweeps (reports are
         emitted at chunk boundaries, so small runs print less often).
+    init_seed : nonnegative int, default 2026
+        Controls the "official" and "prior" starts independently of the Gibbs
+        seed. Under "spectral_varimax", controls only surplus loading columns.
+    initialization : {"official", "prior", "spectral_varimax"}, default "official"
+        Selects how to construct the state before the first Gibbs sweep.
 
     Returns
     -------
@@ -342,28 +330,35 @@ def GS_CSP(
                     the host, S = (n_iter - burn_in) // thin;
         "sigma2"  : (S, p) kept variance vectors, likewise;
         "H_star"  : (S,) number of active factors per kept draw
-                    (sum of z_h > h), drawn against the pre-update B of
-                    the sweep while the kept B is the post-update draw
-                    (half a sweep apart: use marginal summaries only --
-                    see the chain-structure note in the module
-                    docstring); the posterior mean of this chain
-                    estimates E(H* | y), the model dimension;
-        "eta_last": (H, n) latent factors drawn from the FINAL state
-                    (one extra partial sweep), for diagnostics or warm
-                    starts;
+                    (sum of z_h > h) based on the same sweep's loadings;
+        "eta_last": (H, n) latent factors of the last completed sweep,
+                    even when thinning skips that sweep;
         "D_last"  : (p, H) prior stds sqrt(theta_h) from the final
                     state;
         "V_last"  : (H,) final stick (placeholder 0 last);
         "H_star_last" : int, active factors at the final state;
         "seed"    : the seed actually used;
+        "initialization_method" : selected initialization method;
+        "initialization_info" : method and initialization seed, plus
+                    initial_active_factors for official/prior starts or numerical
+                    rank, tail, ordering and rotation for the spectral start;
         "runtime_sec" : wall-clock seconds of the scan loop (excludes
                     the ahead-of-time JIT compilation).
 
-    Initialization: principal-factor initialization (see
-    Initialization) with r = min(H - 1, min(n, p) - 2) leading factors;
-    remaining columns of B start at zero, every sigma_j^2 starts at
-    the noise-floor estimate, and the stick starts at
-    v_l ~ Be(1, alpha) iid (l = 1, ..., H - 1), matching the prior.
+    The official start draws independent standard normal loadings and scores,
+    sets noise and column variances to one, gives all H labels equal weight,
+    and assigns every column the last label. Its initial active count is H-1.
+    Initialization is excluded from the sweep count.
+
+    The prior start draws standard normal scores, then a CSP stick, labels
+    given its weights, column variances given the labels, and independent
+    inverse-gamma noise variances. B is sampled conditional on X and those
+    draws. Its scores, stick and variances carry into the first sweep.
+
+    The spectral alternative initializes B by SVD and varimax and uses
+    the residual second moments with a five-percent floor for sigma_j^2.
+    It samples initial scores and shrinkage parameters conditional on these
+    loadings, so the first loading update uses the spectral starting point.
 
     Numerical safety: all sampled systems are I + PSD by construction;
     the stick is clamped to (eps, 1 - eps) inside shrinkage; every
@@ -426,10 +421,16 @@ def GS_CSP(
             f"({n_iter} - {burn_in}) // {thin} = 0; reduce thin or burn_in"
         )
 
+    if X.ndim != 2:
+        raise ValueError(f"X must be 2-dimensional, got shape {tuple(X.shape)}")
     n, p = X.shape
-    if min(n, p) < 3:
+    if n < 2 or p < 1:
+        raise ValueError(f"X requires n >= 2 and p >= 1, got shape {tuple(X.shape)}")
+    if not isinstance(initialization, str) or initialization not in (
+        "official", "prior", "spectral_varimax"
+    ):
         raise ValueError(
-            f"need min(n, p) >= 3 for initialization, got (n, p) = ({n}, {p})"
+            f"initialization must be 'official', 'prior' or 'spectral_varimax', got {initialization!r}"
         )
     if H > p + 1:
         warnings.warn(
@@ -444,29 +445,31 @@ def GS_CSP(
     # host-side float64 t log-normalizer for the z-step (see shrinkage)
     constant = make_log_t_constant(p, a_theta, b_theta)
 
-    # one key per sweep, split up front: same seed -> same chain.  Two
-    # extra children are reserved: the stick initialization and the
-    # eta_last / D_last partial sweep at the end of the run; children
-    # of one split are distinct by construction, so they never collide
-    # with in-chain sweep keys.
-    keys_all = jax.random.split(key, n_iter + 2)
-    keys, key_init, key_extra = (keys_all[:n_iter], keys_all[n_iter],
-                                 keys_all[n_iter + 1])
+    # Reserve a child for the spectral start outside the sweep stream.
+    keys_all = jax.random.split(key, n_iter + 1)
+    keys, key_init = keys_all[:n_iter], keys_all[n_iter]
 
     # ---- initialize ---------------------------------------------------------
-    # at most H - 1 factors can be active under the truncated CSP
-    r = min(H - 1, min(n, p) - 2)
-    B0, s2_0 = Initialization(X, r)
-    B = jnp.zeros((p, H), dtype=_F32).at[:, :r].set(B0)
-    sigma2 = jnp.full((p,), s2_0, dtype=_F32)
-    # stick: v_l ~ Be(1, alpha) iid (l = 1..H-1), placeholder 0 last
-    v0 = jax.random.beta(key_init, 1.0, alpha, shape=(H - 1,), dtype=_F32)
-    V = jnp.concatenate([jnp.clip(v0, _EPS, 1.0 - _EPS),
-                         jnp.zeros((1,), _F32)])
+    if initialization == "official":
+        state, initialization_info = _official_initial_state(X, H, init_seed)
+    elif initialization == "prior":
+        state, initialization_info = _prior_initial_state(
+            X, H, alpha, a_theta, b_theta, theta_inf, a_sigma, b_sigma, init_seed,
+        )
+    else:
+        B_seed, sigma2_seed, initialization_info = spectral_seeds(X, H, seed=init_seed)
+        B = jnp.asarray(B_seed, dtype=_F32)
+        sigma2 = jnp.asarray(sigma2_seed, dtype=_F32)
+        k_v, k_eta, k_sh = jax.random.split(key_init, 3)
+        eta = eta_sample(k_eta, X, B, sigma2)
+        D, V, Z = shrinkage(
+            k_sh, B, _initial_stick(k_v, H, alpha),
+            alpha, a_theta, b_theta, theta_inf, constant,
+        )
+        state = _State(B, sigma2, eta, D[0], V, Z)
 
     n_keep = (n_iter - burn_in) // thin
     args = (X, alpha, a_theta, b_theta, theta_inf, constant, a_sigma, b_sigma)
-    state = (B, sigma2, V)
 
     # ---- ahead-of-time compilation (not timed) ------------------------------
     # One compilation per DISTINCT chunk length per runner: lower() traces
@@ -495,7 +498,7 @@ def GS_CSP(
     for c in burn_sizes:
         state = _run_burn(state, keys[start:start + c], *args)
         start += c
-        _audit_host((np.asarray(state[0]), np.asarray(state[1])), start)
+        _audit_host((state.B, state.sigma2, state.eta, state.D, state.V), start)
         if verbose and (start - last_report >= report or start == n_iter):
             print(f"GS_CSP: sweep {start}/{n_iter}", flush=True)
             last_report = start
@@ -505,7 +508,7 @@ def GS_CSP(
     for c in keep_sizes:
         state, (Bc, s2c, hsc) = _run_keep(state, keys[start:start + c], *args)
         Bc, s2c = np.asarray(Bc), np.asarray(s2c)
-        _audit_host((Bc, s2c), start + c)
+        _audit_host((Bc, s2c, state.eta, state.D, state.V), start + c)
         # global sweep indices (after burn-in) covered by this chunk
         idx = np.arange(start - burn_in, start - burn_in + c)
         sel = (idx + 1) % thin == 0                     # keep-every-thin
@@ -526,26 +529,16 @@ def GS_CSP(
             "bookkeeping is inconsistent -- please report this bug"
         )
 
-    # eta_last / D_last / V_last: one extra partial sweep from the final
-    # state (steps 1-2 only; same marginal law as the last in-chain
-    # draws).  key_extra is the reserved child of the up-front split, so
-    # these draws are independent of every sweep key and the whole run
-    # stays reproducible from `seed` alone.
-    B_f, s2_f, V_f = state
-    k_eta, k_sh = jax.random.split(key_extra)
-    eta_last = eta_sample(k_eta, X, B_f, s2_f)
-    D_last, V_last, Z_last = shrinkage(k_sh, B_f, V_f, alpha, a_theta,
-                                       b_theta, theta_inf, constant)
-    h_star_last = int((np.asarray(Z_last) > np.arange(H)).sum())
-
     return {
         "B": B_keep,
         "sigma2": s2_keep,
         "H_star": hs_keep,
-        "eta_last": np.asarray(eta_last),
-        "D_last": np.asarray(D_last),
-        "V_last": np.asarray(V_last),
-        "H_star_last": h_star_last,
+        "eta_last": np.asarray(state.eta),
+        "D_last": np.broadcast_to(np.asarray(state.D), (p, H)),
+        "V_last": np.asarray(state.V),
+        "H_star_last": int(np.count_nonzero(np.asarray(state.Z) > np.arange(H))),
         "seed": seed,
+        "initialization_method": initialization_info["method"],
+        "initialization_info": initialization_info,
         "runtime_sec": runtime,
     }

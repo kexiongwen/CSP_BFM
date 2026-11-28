@@ -26,8 +26,8 @@ Rotation-Sign-Permutation (RSP) post-processing for factor switching.
 - **Exact Gibbs sampler** — every block is an exact full conditional (whitened
   perturb-and-solve for the factors and loadings, conjugate updates elsewhere);
   no Metropolis–Hastings tuning.
-- **Bit-exact reproducibility** — the same `seed` reproduces the chain
-  bit-for-bit; chunking and thinning do not change the draws.
+- **Reproducibility** — the same initialization method, `seed` and
+  `init_seed` reproduce the chain on the same backend.
 - **sklearn-style estimator** — fitted accessors, credible-interval dimension
   rule, RSP alignment, on-demand factor scores, Monte Carlo moments of `Σ`.
 - **Optional diagnostics** — per-entry ESS via ArviZ.
@@ -60,24 +60,103 @@ X = rng.standard_normal((400, 3)) @ B_true.T + 0.5**0.5 * rng.standard_normal((4
 X -= X.mean(axis=0)                       # the model has zero mean
 
 out = GS_CSP(X, H=10, n_iter=1500, burn_in=500, seed=2025, verbose=False)
-print(out["H_star"].mean())               # ≈ 3 — the true number of factors
+print(out["H_star"].mean())               # posterior mean active-factor count
 ```
 
 The driver returns `"B" (S, p, H)`, `"sigma2" (S, p)` and `"H_star" (S,)`,
-plus final-state diagnostics (`"eta_last"`, `"D_last"`, `"V_last"`,
-`"H_star_last"`, `"seed"`, `"runtime_sec"`).
+plus the last completed sweep's scores, loading prior standard deviations,
+sticks and active count (`"eta_last"`, `"D_last"`, `"V_last"`, `"H_star_last"`).
+These describe sweep `n_iter` even when thinning skips that sweep.
+`"seed"`, `"runtime_sec"`, `"initialization_method"` and
+`"initialization_info"` describe the run and its starting state.
 
 ### Estimator interface
 
 ```python
 from CSP_JAX import GibbsCSP
 
-gs = GibbsCSP(H=10, n_iter=2000, burn_in=1000, seed=2025).fit(X)  # centers internally
+gs = GibbsCSP(H=10, seed=2025).fit(X)
+# Defaults: alpha=5, b_sigma=0.3, n_iter=20000, burn_in=10000
+# thin=10, center=False  -> 1000 kept draws
 gs.n_factors()                 # posterior median of H*  (the CSP rule)
 gs.h_star_summary()            # mean / median / 95% credible interval of H*
 gs.B_hat_, gs.Sigma_           # posterior-mean loadings, plug-in covariance
 gs.Sigma_mc_, gs.Sigma_var_    # Monte Carlo posterior moments of Sigma
 ```
+
+The estimator defaults to `center=False`; pass `center=True` when the input
+columns have not already been centered.
+
+## Initialization
+
+Both `GS_CSP` and `GibbsCSP` default to `initialization="official"`.
+Pass `"prior"` or `"spectral_varimax"` to select another start. All three
+use the caller's fixed truncation `H` and accept prepared data of shape
+`(n, p)` with `n >= 2`, `p >= 1` and finite float32 values.
+
+### Official start
+
+The initial loadings and factor scores are independent standard normal
+draws. All noise and column variances start at one, including the terminal
+column. The initial label weights are uniform. Every label starts at
+`H` in the authors' one-based indexing, giving an initial active count
+of `H - 1`. The first loading update uses the initial scores and variances.
+The first posterior count comes from labels sampled later in that sweep.
+[Authors' R initialization](https://github.com/siriolegramanti/CUSP/blob/593806f4c91871512c19d1894beaa7ae2fd08fe0/cusp.R#L38-L46)
+
+Every mode uses the same sweep order as the authors. Draw the loadings,
+update the noise variances, draw the factor scores, then update the labels,
+stick weights and column variances. Each stored `H_star` counts labels
+sampled using the loadings from that same sweep. `n_iter` counts complete
+sweeps beginning with the first loading update.
+[Authors' Gibbs updates](https://github.com/siriolegramanti/CUSP/blob/593806f4c91871512c19d1894beaa7ae2fd08fe0/cusp.R#L55-L110)
+
+### Prior start
+
+1. Draw each observation's factor scores independently from the standard
+   multivariate normal.
+2. Draw the beta sticks, then sample each column's label from the resulting
+   stick weights. Spike columns get variance `theta_inf` and slab columns
+   draw their variance from `IG(a_theta, b_theta)`. The last column is a spike.
+3. Draw each variable's noise variance independently from `IG(a_sigma, b_sigma)`.
+   The first sweep uses these scores, column variances and noise variances
+   in the Gaussian loading update.
+
+`init_seed` (default `2026`) controls the entire prior start independently
+of the Gibbs `seed`. This start accepts constant columns.
+After fitting, `gs.initialization_method_` records the
+method and `gs.initialization_info_["initial_active_factors"]` counts the
+starting slab columns. Use `gs.H_star_samples_` for counts from retained
+posterior draws.
+
+### Spectral-varimax start
+
+For the previous data-dependent start, pass
+`initialization="spectral_varimax"`. It uses the prepared float32 data
+and the following procedure, adapted from [LH_BFM](https://github.com/kexiongwen/LH_BFM).
+
+1. A host-side float64 thin SVD retains `r = min(H, numerical_rank(X))`
+   directions, using the float32 rank tolerance
+   `max(n, p) * eps_float32 * d_max`. Their loadings are
+   `Q_r D_r / sqrt(n)`, followed by orthogonal varimax.
+2. Each variable's initial noise variance is its unexplained second moment,
+   floored at 5% of its observed second moment. These starting variances
+   are computed before rotation.
+3. If `H > r`, only the extra columns receive normal perturbations from a
+   local NumPy generator controlled by `init_seed=2026`. Their entry variance
+   is `noise_j * min(1/n, 0.01/(H-r))`.
+4. All columns are stably ordered by decreasing
+   `sum_j (B_jk**2 + noise_j/n)**0.25`, matching the increasing-shrinkage
+   coordinate order. Given these loadings and noise variances, draw initial
+   conditional scores. Use the same loadings and initial stick to draw the
+   shrinkage variables. The resulting scores and column scales carry the
+   spectral information into the first loading update.
+
+When `H <= r`, `init_seed` has no effect on the spectral loading seeds.
+The spectral procedure requires nonconstant
+columns, a resolved singular direction, and representable float32 starting
+scales. Its `initialization_info_` records rank, tail size, column
+permutation and varimax diagnostics.
 
 ## Model
 
@@ -111,9 +190,8 @@ Because $\pi_h$ increases with $h$, later factors are shrunk harder; the
 truncation leaves at most $H-1$ active factors and `H*` counts them.
 $\alpha$ equals the prior expected number of active factors in the infinite
 process, before truncation. Current implementation defaults are
-$\alpha=4$, $a_\theta=b_\theta=2$, $\theta_\infty=0.05$,
-$(a_\sigma,b_\sigma)=(1,1)$. The paper used $\alpha=5$ and
-$(a_\sigma,b_\sigma)=(1,0.3)$, with the same remaining prior parameters.
+$\alpha=5$, $a_\theta=b_\theta=2$, $\theta_\infty=0.05$, and
+$(a_\sigma,b_\sigma)=(1,0.3)$, matching the paper's simulation settings.
 
 > [!NOTE]
 > - `a_theta > 1` is required for the paper's Theorem 2; otherwise a
@@ -160,9 +238,9 @@ scores = gs.sample_factors(X, return_eta=True, return_eta_aligned=True, seed=123
 - The `z` step works in log space (no exponentiation); `log ω` is assembled from
   an exclusive cumsum of clamped sticks; the Student-t normalizer is computed
   host-side in float64.
-- Randomness is explicit: keys are split per sweep, so the same `seed` replays
-  the chain exactly. The chain runs as chunked `lax.scan` with ahead-of-time
-  compilation; every chunk is host-audited for finite values.
+- Gibbs keys are split per sweep. The chain runs in chunks using
+  `lax.scan` with ahead-of-time compilation. Each chunk is checked for
+  finite values on the host.
 - `fit()` is transactional (a failure restores the previous estimator state);
   a failed RSP run leaves estimates untouched.
 
@@ -170,7 +248,8 @@ scores = gs.sample_factors(X, return_eta=True, return_eta_aligned=True, seed=123
 
 ```
 CSP_JAX/
-├── GS_CSP.py            # sampler driver + principal-factor initialization
+├── GS_CSP.py            # sampler driver
+├── _spectral.py         # spectral-varimax loading and noise initialization
 ├── eta_sample.py B_sample.py Sigma2_sample.py shrinkage.py   # Gibbs blocks
 ├── base.py gibbs.py     # BaseCSP / GibbsCSP estimator
 ├── ESS.py _posterior.py _factor_scores.py
@@ -181,21 +260,30 @@ demos/                   # two executed notebooks
 
 ## Demos
 
-- [`demos/demo1.ipynb`](demos/demo1.ipynb) — five block factors, `n=100 ≪ p=1956`,
-  homoscedastic noise: `E(H*|y)=4` at `H=50` (the 45 spike columns absorb the
-  weakest factor; with the conservative `H=10` the design recovers 5 — the
-  paper §3.3 trade-off).
-- [`demos/demo2.ipynb`](demos/demo2.ipynb) — sparse random loadings,
-  `n=100 ≪ p=1000`, heteroscedastic noise: `E(H*|y)=5` at `H=50`.
+Both demos use five generating factors, a fixed `H=50`, the official
+initialization, `init_seed=2026` and Gibbs `seed=2025`. Both runs used the loadings-first
+Gibbs order and retained 1,000 draws from 20,000 sweeps after discarding
+the first 10,000 and keeping every tenth subsequent draw.
+
+| Demo | Data | Posterior mean of $H^*$ | 95% credible interval | Relative Frobenius error of the posterior mean covariance |
+| --- | --- | ---: | --- | ---: |
+| [Demo 1](demos/demo1.ipynb) | Overlapping blocks, $n=100$, $p=1956$ | 4.01 | [4, 4] | 0.422957 |
+| [Demo 2](demos/demo2.ipynb) | Sparse loadings and heteroscedastic noise, $n=100$, $p=1000$ | 5.00 | [5, 5] | 0.284626 |
+
+The two CSV tables summarize bulk ESS across upper-triangular covariance
+entries, including the diagonal. Each entry uses its own chain of 1,000
+covariance draws. Group membership uses the exact generating covariance.
+[True zero entries](demos/official_covariance_ess_true_zero.csv) ·
+[True nonzero entries](demos/official_covariance_ess_true_nonzero.csv)
 
 ## PBMC3k analysis
 
-The fixed PBMC workflow is `X_scaled -> GibbsCSP(center=False) -> RSP ->
-conditional-mean scores -> loading-column L2 norm weighting -> all 50 columns
--> Leiden (resolution 0.40) -> 9 clusters`. Cluster plots use display labels
-1–9; raw labels and marker files remain zero-based. The native `H*` posterior
-is summarized separately in the original CSP coordinates, not after varimax
-rotation. See `PBMC/plan.md` for the fixed workflow and current diagnostics.
+The PBMC workflow fits `GibbsCSP(center=False)` to `X_scaled`, applies RSP,
+weights all 50 conditional-mean score columns by their loading-column L2
+norms, and runs Leiden at resolution 0.40. The saved spectral-varimax
+analysis produced eight clusters, displayed as 1–8 in its plots. Raw labels
+and marker files use zero-based numbering. The native `H*` posterior is
+summarized in the original CSP coordinates. [PBMC workflow and saved diagnostics](PBMC/plan.md)
 
 `PBMC/data_processing.py` reproduces the Seurat/Scanpy preprocessing, including
 `seurat_v3` HVG selection on counts with `n_top_genes=2000`,
@@ -210,12 +298,13 @@ PCA is a reference, not cell-type truth. ARI and AMI measure clustering
 agreement only; the output field named `nmi` contains AMI for compatibility.
 
 The fixed CSP settings are `H=50`, `alpha=5`, `a_theta=b_theta=2`,
-`theta_inf=0.05`, `a_sigma=b_sigma=1`, `n_iter=20000`, `burn_in=10000`,
-`thin=10`, and `seed=2026`. RSP is required. Conditional means are accumulated
-in batches using each draw's RSP transform and multiplied by the aligned
+`theta_inf=0.05`, `a_sigma=1`, `b_sigma=0.3`, `n_iter=20000`, `burn_in=10000`,
+`thin=10`, `seed=2026` and `init_seed=2026`. The PBMC script inherits
+the estimator default, so a new run uses official initialization. RSP is required.
+Conditional means are accumulated in batches using each draw's RSP transform
+and multiplied by the aligned
 `B_hat_` column norms. All 50 weighted columns are used for the Euclidean
-neighbor graph and Leiden clustering. The current nine-cluster result is fixed
-as an analysis choice, not evidence for a true cell-type count.
+neighbor graph and Leiden clustering.
 
 ```bash
 # Fixed preprocessing
@@ -228,12 +317,12 @@ python PBMC/PCA.py PBMC/data/pbmc3k_raw.h5ad \
   --output PBMC/data/notebook_scaled_pca_baseline.h5ad \
   --figure-dir PBMC/figures/notebook_scaled_pca
 
-# Formal CSP chain (1000 retained draws)
+# CSP chain with official initialization (1000 retained draws)
 python PBMC/CSP_GS.py PBMC/data/notebook_scaled_pca_baseline.h5ad \
-  --output PBMC/data/notebook_scaled_csp_norm_d50_r0p4_k9_n20000_b10000_t10_h50.h5ad \
-  --figure-dir PBMC/figures/notebook_scaled_csp_norm_d50_r0p4_k9_n20000_b10000_t10_h50
+  --output PBMC/data/notebook_scaled_csp_official_d50_r0p4_n20000_b10000_t10_h50.h5ad \
+  --figure-dir PBMC/figures/notebook_scaled_csp_official_d50_r0p4_n20000_b10000_t10_h50
 
-# Summary report
+# Summary report for the saved formal analysis
 python -m jupyter nbconvert --to notebook --execute --inplace PBMC/PBMC.ipynb
 ```
 

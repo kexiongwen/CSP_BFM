@@ -1,0 +1,22 @@
+{
+  "group": "true_nonzero",
+  "definition": "Sigma_true[i, j] != 0.0",
+  "triangle": "upper_including_diagonal",
+  "min": 12.533791658835414,
+  "median": 440.03291423351453,
+  "mean": 454.3094613572228,
+  "std": 190.81386029675963,
+  "std_ddof": 0,
+  "max": 1199.3090512894023,
+  "q25": 310.3579223587735,
+  "q75": 585.1536322213864,
+  "n_entries": 588986,
+  "n_draws": 1000,
+  "method": "bulk",
+  "p": 1956,
+  "H": 50,
+  "data_seed": 1,
+  "sampler_seed": 2025,
+  "init_seed": 2026,
+  "source_npz": "demo1_posterior_covariance_ess.npz"
+}

@@ -213,7 +213,7 @@ def shrinkage(
     # ---- step 4: z_h | B, omega  (eq. 8) ------------------------------------
     Z = jax.random.categorical(key_z,
                                z_logits(B, V, a_theta, b_theta, theta_inf,
-                                        constant), axis=1)      # 0-based
+                                        constant), axis=1).astype(jnp.int32)
 
     # ---- step 5: v_l | z  (conjugate Beta), l = 1..H-1 ----------------------
     counts = (Z[:, None] == h_idx[None, :]).sum(0)   # #{z_h = l},   (H,)

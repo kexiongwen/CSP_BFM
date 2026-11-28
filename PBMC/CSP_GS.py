@@ -64,7 +64,7 @@ class CSPConfig:
     b_theta: float = 2.0
     theta_inf: float = 0.05
     a_sigma: float = 1.0
-    b_sigma: float = 1.0
+    b_sigma: float = 0.3
     n_iter: int = 20000
     burn_in: int = 10000
     thin: int = 10
@@ -333,8 +333,8 @@ def _sampling_diagnostics(
             not np.isfinite(min_bulk) or min_bulk < 400 or h_star_saturated
         ),
         "chain_coordinate_note": (
-            "H* and same-index B differ by half a sweep; use marginal summaries, "
-            "not per-draw joint interpretation. H* is not defined after RSP."
+            "H* counts the labels drawn from the same sweep's raw loadings. "
+            "It refers to the original CSP coordinates."
         ),
         "truncation_note": (
             "Every retained draw has H*=H-1; the dimension posterior and truncation "
@@ -404,6 +404,8 @@ def run_csp(
         "n_kept": int(S),
         "retained_sweeps": config.burn_in + config.thin * np.arange(1, S + 1),
         "seed": int(estimator.seed_),
+        "initialization": estimator.initialization_method_,
+        "init_seed": int(estimator.init_seed),
         "center": False,
         "runtime_sec": float(estimator.runtime_sec_),
         "fit_wall_sec": float(fit_wall_sec),
@@ -710,14 +712,16 @@ def main() -> None:
     args = parser.parse_args()
 
     result = run_csp_from_baseline(args.data_path, config=CSPConfig())
+    cluster_key = result.adata.uns[result.name]["run"]["leiden"]
+    n_clusters = int(result.adata.obs[cluster_key].nunique())
     output = args.output or Path(
-        f"PBMC/data/notebook_scaled_csp_norm_d50_r0p4_k9_n{result.config.n_iter}"
+        f"PBMC/data/notebook_scaled_csp_norm_d50_r0p4_k{n_clusters}"
+        f"_n{result.config.n_iter}"
         f"_b{result.config.burn_in}_t{result.config.thin}_h{result.config.H}.h5ad"
     )
     h5ad_path, model_path = save_csp_result(result, output)
     fit = result.diagnostics["fit"]
     sampling = result.diagnostics["sampling"]
-    cluster_key = result.adata.uns[result.name]["run"]["leiden"]
     print(
         f"{result.name}: kept={fit['n_kept']}, "
         f"clusters={result.adata.obs[cluster_key].nunique()}, "

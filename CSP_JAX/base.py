@@ -57,7 +57,7 @@ class BaseCSP:
         Truncation level of the loading matrix (number of columns).
         At most ``H - 1`` factors can be active, since the Hth column is
         spiked by construction.
-    alpha : float, default 4.0
+    alpha : float, default 5.0
         CSP concentration parameter: the prior expected number of
         active factors in the infinite process, before truncation.
         The paper used 5.
@@ -70,9 +70,9 @@ class BaseCSP:
         but strictly positive; paper default 0.05.
     a_sigma, b_sigma : float
         Inverse-gamma hyperparameters of sigma_j^2 ~ IG(a_sigma,
-        b_sigma); both must be > 0.  Defaults (1, 1); the paper used
-        (1, 0.3).
-    center : bool, default True
+        b_sigma); both must be > 0.  Defaults (1, 0.3), as used in
+        the paper's simulations.
+    center : bool, default False
         Subtract the column means of X before fitting (the model has
         zero mean).  The column means are stored in ``x_offset_``.
 
@@ -88,13 +88,13 @@ class BaseCSP:
     def __init__(
         self,
         H,
-        alpha=4.0,
+        alpha=5.0,
         a_theta=2.0,
         b_theta=2.0,
         theta_inf=0.05,
         a_sigma=1.0,
-        b_sigma=1.0,
-        center=True,
+        b_sigma=0.3,
+        center=False,
     ):
         self.H = H
         self.alpha = alpha
@@ -119,8 +119,8 @@ class BaseCSP:
     def fit(self, X):
         """Fit the model to the data matrix X and return ``self``.
 
-        X is validated, coerced to float32 and column-centered (unless
-        ``center=False``); the concrete algorithm then runs in
+        X is validated, coerced to float32 and column-centered when
+        ``center=True``; the concrete algorithm then runs in
         :meth:`_fit_arrays`.  Results of a previous :meth:`align_factors`
         call are discarded only after the new fit succeeds: a fit that
         raises leaves the estimator exactly as it was.

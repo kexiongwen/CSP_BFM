@@ -35,10 +35,10 @@ class GibbsCSP(BaseCSP):
     Parameters
     ----------
     H : int
-        Truncation level of the loading matrix (number of columns).
+        Number of loading columns, fixed throughout sampling.
         At most ``H - 1`` factors can be active, since the Hth column is
         spiked by construction.
-    alpha : float, default 4.0
+    alpha : float, default 5.0
         CSP concentration parameter: the prior expected number of
         active factors in the infinite process, before truncation.
         The paper used 5.
@@ -51,17 +51,40 @@ class GibbsCSP(BaseCSP):
         default 0.05.
     a_sigma, b_sigma : float
         Inverse-gamma hyperparameters of the noise variances.
-        Defaults (1, 1); the paper used (1, 0.3)
-        (Bhattacharya & Dunson, 2011).
-    center : bool, default True
-        Subtract the column means of X before fitting.
+        Defaults (1, 0.3), as used in the paper's simulations
+        (following Bhattacharya & Dunson, 2011).
+    center : bool, default False
+        Subtract the column means of X before fitting when True.
     n_iter, burn_in, thin : int
-        Total sweeps, discarded initial sweeps, and keep-every-thin.
+        Total completed sweeps after initialization, discarded sweeps,
+        and thinning interval.
+        Defaults are 20000, 10000 and 10, retaining 1000 draws.
     seed : int or None
-        Seed for jax.random.PRNGKey; None draws a random seed.  The same
-        seed (on the same backend) reproduces the same chain bit-exactly.
+        Seed for the Gibbs sweep keys. None draws a random seed. With the
+        same initializer and both seeds fixed, the chain is reproducible
+        on the same backend.
     verbose : bool, default True
         Print progress about every 10% of the sweeps.
+    init_seed : nonnegative int, default 2026
+        Seed for the official and prior starting states, independent of
+        the Gibbs seed. In spectral-varimax mode it controls only the
+        loading columns beyond the numerical data rank.
+    initialization : {"official", "prior", "spectral_varimax"}, default "official"
+        The official start draws independent standard normal loadings and
+        scores, sets every noise and column variance to one, and gives
+        each label weight ``1/H``. Every initial label selects the last
+        component, so the initial active count is ``H - 1``.
+
+        The prior start draws scores, sticks, labels, column variances and
+        noise variances from their joint prior and uses those scores and
+        scales for the first loading update. Both official and prior
+        initialization support constant data columns. The spectral-varimax
+        start uses rotated SVD loadings and residual variances to draw the
+        initial scores and column scales. It requires nonconstant data
+        columns and a resolved singular direction.
+
+        Every mode uses the authors' Gibbs order. Each sweep draws loadings,
+        noise variances, scores, labels, sticks and column variances in turn.
 
     Attributes
     ----------
@@ -73,16 +96,17 @@ class GibbsCSP(BaseCSP):
         Kept noise-variance draws.
     H_star_samples_ : (S,) numpy array
         Kept number of active factors per draw (columns with z_h > h).
-        Its posterior mean estimates E(H* | y), the model dimension --
-        the paper's headline feature.  Always computed from the raw
-        chain; alignment does not change it.  Note that z is drawn
-        BEFORE the loading update within a sweep, so
-        ``H_star_samples_[s]`` and ``B_samples_[s]`` differ by half a
-        sweep: every marginal summary of either chain is exact, but the
-        two arrays are not a synchronous joint posterior draw -- do not
-        pair them entry by entry.
+        The labels counted by ``H_star_samples_[s]`` are sampled given
+        ``B_samples_[s]`` in the same sweep, in the prior's coordinates.
+        The mean of these counts estimates E(H* | y).
     seed_ : int
         The seed actually used.
+    initialization_method_, initialization_info_ : str, dict
+        Selected method and initialization diagnostics. For the official
+        and prior starts, ``initialization_info_["initial_active_factors"]``
+        counts the starting slab allocations before the first Gibbs update.
+        Spectral-varimax diagnostics include rank, number of tail columns,
+        column order and varimax iterations.
     runtime_sec_ : float
         Wall-clock seconds of the scan loop (excludes AOT compilation).
     B_hat_, sigma2_hat_, Sigma_ : numpy arrays
@@ -113,17 +137,17 @@ class GibbsCSP(BaseCSP):
         :meth:`CSP_JAX.base.BaseCSP.align_factors`); removed by the
         next successful ``fit`` call.
     raw_output_ : dict
-        The unmodified return value of the underlying driver, including
-        ``eta_last``, ``D_last``, ``V_last`` and ``H_star_last`` for
-        diagnostics.  ``D_last``/``V_last`` are never aligned (the
-        column-wise shrinkage scales and stick weights have no
-        counterpart under the varimax rotation).
+        The driver's output, including initialization diagnostics and the
+        scores (``eta_last``), column standard deviations (``D_last``),
+        stick fractions (``V_last``) and active count (``H_star_last``)
+        from the final completed sweep. These use the raw coordinates.
+        Thinning can place the last retained draw before that sweep.
 
     Examples
     --------
     Fit, select the dimension, and resolve factor switching::
 
-        gs = GibbsCSP(H=10, n_iter=2000, burn_in=1000, seed=2025).fit(X)
+        gs = GibbsCSP(H=10, n_iter=20000, burn_in=10000, seed=2025).fit(X)
         gs.n_factors()              # posterior median of H* (CSP rule)
         gs.h_star_summary()         # mean / median / 95% CI of H*
         gs.align_factors()          # RSP: varimax + sign/permutation
@@ -159,18 +183,20 @@ class GibbsCSP(BaseCSP):
     def __init__(
         self,
         H,
-        alpha=4.0,
+        alpha=5.0,
         a_theta=2.0,
         b_theta=2.0,
         theta_inf=0.05,
         a_sigma=1.0,
-        b_sigma=1.0,
-        center=True,
-        n_iter=2000,
-        burn_in=1000,
-        thin=1,
+        b_sigma=0.3,
+        center=False,
+        n_iter=20000,
+        burn_in=10000,
+        thin=10,
         seed=None,
         verbose=True,
+        init_seed=2026,
+        initialization="official",
     ):
         super().__init__(
             H, alpha=alpha, a_theta=a_theta, b_theta=b_theta,
@@ -182,6 +208,8 @@ class GibbsCSP(BaseCSP):
         self.thin = thin
         self.seed = seed
         self.verbose = verbose
+        self.init_seed = init_seed
+        self.initialization = initialization
 
     def _fit_arrays(self, Xc):
         # Posterior-moment cache (Sigma_mc_/Sigma_var_/...); a new fit must
@@ -202,12 +230,16 @@ class GibbsCSP(BaseCSP):
             thin=self.thin,
             seed=self.seed,
             verbose=self.verbose,
+            init_seed=self.init_seed,
+            initialization=self.initialization,
         )
         self.raw_output_ = out
         self.B_samples_ = out["B"]
         self.sigma2_samples_ = out["sigma2"]
         self.H_star_samples_ = out["H_star"]
         self.seed_ = out["seed"]
+        self.initialization_method_ = out["initialization_method"]
+        self.initialization_info_ = out["initialization_info"]
         self.runtime_sec_ = out["runtime_sec"]
         self._B_hat = self.B_samples_.mean(axis=0)
         self._sigma2_hat = self.sigma2_samples_.mean(axis=0)

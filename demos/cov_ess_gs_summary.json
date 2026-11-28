@@ -1,0 +1,21 @@
+{
+  "min": 12.533791658835414,
+  "median": 604.8124111831441,
+  "mean": 592.8944804693962,
+  "std": 201.0543928084913,
+  "std_ddof": 0,
+  "max": 1267.2917603325336,
+  "q25": 451.3178476785575,
+  "q75": 743.5780864745396,
+  "n_draws": 1000,
+  "n_entries": 1913946,
+  "method": "bulk",
+  "triangle": "upper_including_diagonal",
+  "p": 1956,
+  "H": 50,
+  "data_seed": 1,
+  "sampler_seed": 2025,
+  "init_seed": 2026,
+  "ess_runtime_sec": 481.8035957920001,
+  "npz_file": "demo1_posterior_covariance_ess.npz"
+}

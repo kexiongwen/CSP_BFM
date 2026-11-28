@@ -20,9 +20,9 @@ assignment backend) are optional and imported lazily.
 from .base import BaseCSP
 from .ESS import ess, ess_summary
 from .gibbs import GibbsCSP
-from .GS_CSP import GS_CSP, Initialization
+from .GS_CSP import GS_CSP
 from .shrinkage import make_log_t_constant, shrinkage, z_logits
 
-__all__ = ["GS_CSP", "Initialization", "shrinkage", "z_logits",
+__all__ = ["GS_CSP", "shrinkage", "z_logits",
            "make_log_t_constant", "ess", "ess_summary",
            "BaseCSP", "GibbsCSP"]
