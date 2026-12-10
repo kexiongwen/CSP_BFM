@@ -45,7 +45,7 @@ def test_first_loading_draw_uses_mean_precision_and_prior_random_streams():
     params = (3, 2.0, 1.5, 3.0, 0.08)
     args = (X, *params, 1.0, 0.3, 123)
     prior, _ = _prior_initial_state(*args)
-    state, _ = _prior_initial_state(*args, mean_precision=True)
+    state, _ = _prior_initial_state(*args, method="prior_mean_precision")
     for field in ("eta", "V", "sigma2"):
         np.testing.assert_array_equal(getattr(state, field), getattr(prior, field))
     D = _expected_scales(*params)

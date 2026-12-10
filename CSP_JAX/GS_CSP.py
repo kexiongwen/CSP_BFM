@@ -35,7 +35,7 @@ is typically enough (see Section 3.3 and Table 1 of the paper).
 JAX engineering (ported from GS_LH_JAX):
 * Single precision (float32) throughout: X is coerced on entry and
   every module derives its dtype from it.
-* Official and both prior-based starts use `init_seed` independently
+* Official and all prior-based starts use `init_seed` independently
   of the sweep seed. Spectral-varimax uses `init_seed` for surplus
   columns and a separate child of the Gibbs key for its initial
   conditional draws.
@@ -76,6 +76,8 @@ __all__ = ["GS_CSP"]
 
 _F32 = jnp.float32
 _EPS = jnp.finfo(_F32).eps
+_PRIOR_STARTS = ("prior", "prior_mean_variance", "prior_mean_precision")
+_INITIALIZATIONS = ("official", *_PRIOR_STARTS, "spectral_varimax")
 
 # Sweeps per lax.scan chunk (see _chunk_sizes): bounds device-side
 # draw storage per chunk and gives one progress report / finiteness
@@ -130,47 +132,75 @@ def _official_initial_state(X, H, init_seed):
     return state, info
 
 
-def _prior_mean_precision_scales(H, alpha, a_theta, b_theta, theta_inf):
-    """Initial loading standard deviations D_h = E[1/theta_h]**(-1/2)."""
+def _prior_masses(H, alpha):
+    """Marginal spike and slab probabilities for the first H-1 columns."""
     # For one-based h < H, q_h = P(z_h > h) = (alpha / (1 + alpha))**h.
     # Host float64 and expm1 preserve the small spike mass for large alpha.
     h = np.arange(1, H, dtype=np.float64)
     log_q = -h * np.log1p(1.0 / float(alpha))
-    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-        precision = (-np.expm1(log_q) / float(theta_inf)
-                     + np.exp(log_q) * (float(a_theta) / float(b_theta)))
-        theta = np.empty(H, dtype=np.float32)
-        theta[:-1] = 1.0 / precision
+    return -np.expm1(log_q), np.exp(log_q)
+
+
+def _initial_column_scales(variances, theta_inf, method):
+    """Append the forced final spike and check scales in sampler precision."""
+    with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+        theta = np.empty(variances.size + 1, dtype=np.float32)
+        theta[:-1] = variances
         theta[-1] = theta_inf  # the last stick consumes all remaining mass
     if not np.all(np.isfinite(theta) & (theta >= np.finfo(np.float32).tiny)):
         raise FloatingPointError(
-            "prior_mean_precision requires finite positive normal float32 column variances"
+            f"{method} requires finite positive normal float32 column variances"
         )
     return jnp.sqrt(jnp.asarray(theta))
 
 
+def _prior_mean_variance_scales(H, alpha, a_theta, b_theta, theta_inf):
+    """Initial loading standard deviations D_h = sqrt(E[theta_h])."""
+    if a_theta <= 1.0:
+        raise ValueError("prior_mean_variance requires a_theta > 1 for a finite slab mean")
+    spike, slab = _prior_masses(H, alpha)
+    slab_mean = float(b_theta) / (float(a_theta) - 1.0)
+    variances = spike * float(theta_inf) + slab * slab_mean
+    return _initial_column_scales(variances, theta_inf, "prior_mean_variance")
+
+
+def _prior_mean_precision_scales(H, alpha, a_theta, b_theta, theta_inf):
+    """Initial loading standard deviations D_h = E[1/theta_h]**(-1/2)."""
+    spike, slab = _prior_masses(H, alpha)
+    with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
+        precision = spike / float(theta_inf) + slab * (float(a_theta) / float(b_theta))
+        variances = 1.0 / precision
+    return _initial_column_scales(variances, theta_inf, "prior_mean_precision")
+
+
 def _prior_initial_state(X, H, alpha, a_theta, b_theta, theta_inf,
-                         a_sigma, b_sigma, init_seed, *, mean_precision=False):
+                         a_sigma, b_sigma, init_seed, *, method="prior"):
     """Draw prior scores, sticks and noise, with sampled or fixed column scales."""
     key = _initialization_key(init_seed)
-    # Keep matching random streams for the two starts at the same init_seed.
+    # Keep matching random streams across starts at the same init_seed.
     k_eta, k_v, k_z, k_theta, k_sigma2, k_B = jax.random.split(key, 6)
 
     n, p = X.shape
-    eta = jax.random.normal(k_eta, (H, n), dtype=_F32)
-    V = _initial_stick(k_v, H, alpha)
-    sigma2 = b_sigma / jax.random.gamma(k_sigma2, a_sigma, (p,), dtype=_F32)
-    if mean_precision:
+    if method == "prior_mean_variance":
+        D = _prior_mean_variance_scales(H, alpha, a_theta, b_theta, theta_inf)
+        # Mean of each Beta(1, alpha) fraction. _log_omega assigns the
+        # remaining mass to the final label and ignores the zero placeholder.
+        v = jnp.full((H - 1,), 1.0 / (1.0 + float(alpha)), dtype=_F32)
+        V = jnp.concatenate([v, jnp.zeros((1,), dtype=_F32)])
+    elif method == "prior_mean_precision":
+        V = _initial_stick(k_v, H, alpha)
         D = _prior_mean_precision_scales(H, alpha, a_theta, b_theta, theta_inf)
-        # The precision integrates out the labels. _sweep overwrites Z and B
-        # before reading either, so no initial draws of these are needed.
-        z = jnp.full((H,), -1, dtype=jnp.int32)
-    else:
+    elif method == "prior":
+        V = _initial_stick(k_v, H, alpha)
         z = jax.random.categorical(k_z, _log_omega(V), shape=(H,)).astype(jnp.int32)
         active = z > jnp.arange(H)
         slab = b_theta / jax.random.gamma(k_theta, a_theta, (H,), dtype=_F32)
         D = jnp.sqrt(jnp.where(active, slab, theta_inf))
+    else:
+        raise ValueError(f"unknown prior initialization {method!r}")
 
+    eta = jax.random.normal(k_eta, (H, n), dtype=_F32)
+    sigma2 = b_sigma / jax.random.gamma(k_sigma2, a_sigma, (p,), dtype=_F32)
     valid_D = jnp.all(jnp.isfinite(D) & (D > 0))
     valid_sigma2 = jnp.all(jnp.isfinite(sigma2) & (sigma2 > 0))
     if not bool(jnp.isfinite(V).all() & valid_D & valid_sigma2):
@@ -178,10 +208,13 @@ def _prior_initial_state(X, H, alpha, a_theta, b_theta, theta_inf,
             "prior initialization produced an invalid stick or variance in float32"
         )
 
-    if mean_precision:
+    if method != "prior":
+        # Both prior means integrate out the labels. _sweep overwrites Z
+        # and B before reading either, so neither needs an initial draw.
+        z = jnp.full((H,), -1, dtype=jnp.int32)
         B = jnp.zeros((p, H), dtype=_F32)
         info = {
-            "method": "prior_mean_precision",
+            "method": method,
             "seed": int(init_seed),
             "initial_column_std": np.asarray(D).tolist(),
         }
@@ -328,9 +361,9 @@ def GS_CSP(
     a_theta, b_theta : float
         IG(a_theta, b_theta) slab of the spike-and-slab prior on
         theta_h.  a_theta > 1 is required by the paper's Theorem 2
-        (finite E(theta_h), full prior support for Omega); violating
-        it issues a RuntimeWarning but the sampler on the H-truncated
-        model remains valid.  Paper default a_theta = b_theta = 2.
+        (finite E(theta_h), full prior support for Omega). Values at or
+        below 1 raise ValueError for prior_mean_variance and issue a
+        RuntimeWarning for other starts. Paper default a_theta = b_theta = 2.
     theta_inf : float
         Spike variance theta_infty (NOT a standard deviation): the
         marginal of the loadings on a spiked column is
@@ -352,10 +385,11 @@ def GS_CSP(
         Print progress about every 10% of the sweeps (reports are
         emitted at chunk boundaries, so small runs print less often).
     init_seed : nonnegative int, default 2026
-        Controls the official and both prior-based starts independently of the
+        Controls the official and all prior-based starts independently of the
         Gibbs seed. Under "spectral_varimax", controls only surplus loading columns.
-    initialization : {"official", "prior", "prior_mean_precision", "spectral_varimax"}, default "official"
-        Selects how to construct the state before the first Gibbs sweep.
+    initialization : str, default "official"
+        Select "official", "prior", "prior_mean_variance", "prior_mean_precision"
+        or "spectral_varimax" for the state before the first Gibbs sweep.
 
     Returns
     -------
@@ -375,7 +409,7 @@ def GS_CSP(
         "initialization_method" : selected initialization method;
         "initialization_info" : method and initialization seed, plus
                     initial_active_factors for official/prior, initial_column_std
-                    for prior_mean_precision, or rank, tail, ordering and
+                    for the two prior mean starts, or rank, tail, ordering and
                     rotation for the spectral start;
         "runtime_sec" : wall-clock seconds of the scan loop (excludes
                     the ahead-of-time JIT compilation).
@@ -390,9 +424,11 @@ def GS_CSP(
     inverse-gamma noise variances. B is sampled conditional on X and those
     draws. Its scores, stick and variances carry into the first sweep.
 
-    The prior_mean_precision start uses the same scores, stick and noise
-    variances as prior, with deterministic loading scales E[1/theta_h]**(-1/2).
-    The last scale is sqrt(theta_inf). Labels are first drawn in sweep one.
+    Both prior mean starts use the same scores and noise variances as prior.
+    The prior_mean_variance start sets the loading scales to sqrt(E[theta_h])
+    and the first H-1 stick fractions to 1/(1+alpha). The prior_mean_precision
+    start uses E[1/theta_h]**(-1/2) and the same random stick as prior.
+    Both fix the last scale at sqrt(theta_inf) and first draw labels in sweep one.
 
     The spectral alternative initializes B by SVD and varimax and uses
     the residual second moments with a five-percent floor for sigma_j^2.
@@ -441,7 +477,12 @@ def GS_CSP(
         if not np.isfinite(val) or not val > 0:  # rejects NaN and +-inf
             raise ValueError(
                 f"{name} must be finite and > 0, got {name} = {val}")
-    if a_theta <= 1.0:
+    if not isinstance(initialization, str) or initialization not in _INITIALIZATIONS:
+        raise ValueError(
+            f"initialization must be one of {_INITIALIZATIONS}, got {initialization!r}"
+        )
+    # The variance start enforces a finite slab mean in its scale helper.
+    if a_theta <= 1.0 and initialization != "prior_mean_variance":
         warnings.warn(
             f"a_theta = {a_theta} violates the condition a_theta > 1 of "
             "the paper's Theorem 2 (E(theta_h) < inf, full prior support "
@@ -465,13 +506,6 @@ def GS_CSP(
     n, p = X.shape
     if n < 2 or p < 1:
         raise ValueError(f"X requires n >= 2 and p >= 1, got shape {tuple(X.shape)}")
-    if not isinstance(initialization, str) or initialization not in (
-        "official", "prior", "prior_mean_precision", "spectral_varimax"
-    ):
-        raise ValueError(
-            "initialization must be 'official', 'prior', 'prior_mean_precision' "
-            f"or 'spectral_varimax', got {initialization!r}"
-        )
     if H > p + 1:
         warnings.warn(
             f"H = {H} exceeds p + 1 = {p + 1}: at most H - 1 factors can be "
@@ -492,10 +526,10 @@ def GS_CSP(
     # ---- initialize ---------------------------------------------------------
     if initialization == "official":
         state, initialization_info = _official_initial_state(X, H, init_seed)
-    elif initialization in ("prior", "prior_mean_precision"):
+    elif initialization in _PRIOR_STARTS:
         state, initialization_info = _prior_initial_state(
             X, H, alpha, a_theta, b_theta, theta_inf, a_sigma, b_sigma, init_seed,
-            mean_precision=initialization == "prior_mean_precision",
+            method=initialization,
         )
     else:
         B_seed, sigma2_seed, initialization_info = spectral_seeds(X, H, seed=init_seed)

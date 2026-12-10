@@ -90,8 +90,8 @@ columns have not already been centered.
 ## Initialization
 
 Both `GS_CSP` and `GibbsCSP` default to `initialization="official"`.
-Other options are `"prior"`, `"prior_mean_precision"` and `"spectral_varimax"`.
-All four use the caller's fixed truncation `H` and accept prepared data of shape
+Other options are `"prior"`, `"prior_mean_variance"`, `"prior_mean_precision"` and
+`"spectral_varimax"`. All five use the caller's fixed truncation `H` and accept data of shape
 `(n, p)` with `n >= 2`, `p >= 1` and finite float32 values.
 
 ### Official start
@@ -129,13 +129,11 @@ method and `gs.initialization_info_["initial_active_factors"]` counts the
 starting slab columns. Use `gs.H_star_samples_` for counts from retained
 posterior draws.
 
-### Prior mean precision start
+### Prior mean variance start
 
-Use `initialization="prior_mean_precision"` to set deterministic column
-scales for the first loading update. With the same `init_seed`, the scores,
-sticks and noise variances match the `"prior"` start. The initial precision
-averages over the CSP prior, including the sticks and allocation labels.
-For one-based column indices, define
+Use `initialization="prior_mean_variance"` to initialize column variances
+and stick fractions at their prior means. The slab mean is finite only for
+`a_theta > 1`. For one-based column indices, the marginal slab probability is
 
 $$
 q_h = \Pr(z_h > h) =
@@ -145,8 +143,34 @@ q_h = \Pr(z_h > h) =
 \end{cases}
 $$
 
-The initial variance and the standard deviation passed to the loading
-sampler are
+The first loading update uses the square root of the marginal mean variance
+
+$$
+\theta_h^{(0)} = E[\theta_h]
+= (1-q_h)\theta_\infty + q_h\frac{b_\theta}{a_\theta-1},
+\qquad D_h^{(0)} = \sqrt{\theta_h^{(0)}}.
+$$
+
+The initial stick fractions are $v_l^{(0)}=1/(1+\alpha)$ for $l<H$.
+The last label receives all remaining mass, so the last column variance
+is exactly $\theta_\infty$. With the same `init_seed`, the scores and
+noise variances match the `"prior"` start. The first sweep samples labels
+from the new loadings and these initial stick weights, then draws fresh
+sticks and column variances. As for the mean precision start below,
+`initial_column_std` records the initial scales. There is no
+`initial_active_factors` count before the first label draw.
+
+```python
+gs = GibbsCSP(H=10, initialization="prior_mean_variance", seed=2025).fit(X)
+print(gs.initialization_info_["initial_column_std"])
+```
+
+### Prior mean precision start
+
+Use `initialization="prior_mean_precision"` to initialize each column's
+precision at its prior mean. With the same `init_seed`, the scores, sticks
+and noise variances match the `"prior"` start. Using the same marginal
+slab probabilities $q_h$ defined above, the initial scales satisfy
 
 $$
 \theta_h^{(0)} = \frac{1}{E[\theta_h^{-1}]}
@@ -156,9 +180,7 @@ $$
 
 This fixes the last variance at $\theta_\infty$. The first sweep samples
 labels using the new loadings and the initial random sticks, then updates
-sticks and column variances as usual. The first active count comes from
-that sweep. Initialization diagnostics record `initial_column_std` and omit
-`initial_active_factors` because no labels were drawn at initialization.
+sticks and column variances as usual.
 
 ```python
 gs = GibbsCSP(H=10, initialization="prior_mean_precision", seed=2025).fit(X)
@@ -230,8 +252,9 @@ $\alpha=5$, $a_\theta=b_\theta=2$, $\theta_\infty=0.05$, and
 $(a_\sigma,b_\sigma)=(1,0.3)$, matching the paper's simulation settings.
 
 > [!NOTE]
-> - `a_theta > 1` is required for the paper's Theorem 2; otherwise a
->   `RuntimeWarning` is issued (the sampler on the truncated model remains valid).
+> - `a_theta > 1` is required for the paper's Theorem 2 and for the
+>   `"prior_mean_variance"` start. For `0 < a_theta <= 1`, that start raises
+>   `ValueError`. Other starts issue a `RuntimeWarning` and can still run.
 > - `H = p + 1` is the conservative truncation; larger `H` issues a
 >   `RuntimeWarning` (paper §3.3). Monitor `E(π_H) = 1 - (α/(1+α))^H` to check
 >   that `H` is large enough.
