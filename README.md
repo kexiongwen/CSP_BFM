@@ -90,8 +90,8 @@ columns have not already been centered.
 ## Initialization
 
 Both `GS_CSP` and `GibbsCSP` default to `initialization="official"`.
-Pass `"prior"` or `"spectral_varimax"` to select another start. All three
-use the caller's fixed truncation `H` and accept prepared data of shape
+Other options are `"prior"`, `"prior_mean_precision"` and `"spectral_varimax"`.
+All four use the caller's fixed truncation `H` and accept prepared data of shape
 `(n, p)` with `n >= 2`, `p >= 1` and finite float32 values.
 
 ### Official start
@@ -128,6 +128,42 @@ After fitting, `gs.initialization_method_` records the
 method and `gs.initialization_info_["initial_active_factors"]` counts the
 starting slab columns. Use `gs.H_star_samples_` for counts from retained
 posterior draws.
+
+### Prior mean precision start
+
+Use `initialization="prior_mean_precision"` to set deterministic column
+scales for the first loading update. With the same `init_seed`, the scores,
+sticks and noise variances match the `"prior"` start. The initial precision
+averages over the CSP prior, including the sticks and allocation labels.
+For one-based column indices, define
+
+$$
+q_h = \Pr(z_h > h) =
+\begin{cases}
+(\alpha/(1+\alpha))^h & h < H,\\
+0 & h = H.
+\end{cases}
+$$
+
+The initial variance and the standard deviation passed to the loading
+sampler are
+
+$$
+\theta_h^{(0)} = \frac{1}{E[\theta_h^{-1}]}
+= \left(\frac{1-q_h}{\theta_\infty}+q_h\frac{a_\theta}{b_\theta}\right)^{-1},
+\qquad D_h^{(0)} = \sqrt{\theta_h^{(0)}}.
+$$
+
+This fixes the last variance at $\theta_\infty$. The first sweep samples
+labels using the new loadings and the initial random sticks, then updates
+sticks and column variances as usual. The first active count comes from
+that sweep. Initialization diagnostics record `initial_column_std` and omit
+`initial_active_factors` because no labels were drawn at initialization.
+
+```python
+gs = GibbsCSP(H=10, initialization="prior_mean_precision", seed=2025).fit(X)
+print(gs.initialization_info_["initial_column_std"])
+```
 
 ### Spectral-varimax start
 

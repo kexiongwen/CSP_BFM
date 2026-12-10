@@ -66,10 +66,10 @@ class GibbsCSP(BaseCSP):
     verbose : bool, default True
         Print progress about every 10% of the sweeps.
     init_seed : nonnegative int, default 2026
-        Seed for the official and prior starting states, independent of
+        Seed for the official and both prior-based starts, independent of
         the Gibbs seed. In spectral-varimax mode it controls only the
         loading columns beyond the numerical data rank.
-    initialization : {"official", "prior", "spectral_varimax"}, default "official"
+    initialization : {"official", "prior", "prior_mean_precision", "spectral_varimax"}, default "official"
         The official start draws independent standard normal loadings and
         scores, sets every noise and column variance to one, and gives
         each label weight ``1/H``. Every initial label selects the last
@@ -77,11 +77,16 @@ class GibbsCSP(BaseCSP):
 
         The prior start draws scores, sticks, labels, column variances and
         noise variances from their joint prior and uses those scores and
-        scales for the first loading update. Both official and prior
-        initialization support constant data columns. The spectral-varimax
-        start uses rotated SVD loadings and residual variances to draw the
-        initial scores and column scales. It requires nonconstant data
-        columns and a resolved singular direction.
+        scales for the first loading update.
+
+        The prior_mean_precision start keeps the prior scores, sticks and
+        noise variances. It sets the first loading precision in each column
+        to the marginal prior mean E[1/theta_h], with a forced final spike.
+        These three starts support constant data columns.
+
+        The spectral-varimax start uses rotated SVD loadings and residual
+        variances to draw the initial scores and column scales. It requires
+        nonconstant data columns and a resolved singular direction.
 
         Every mode uses the authors' Gibbs order. Each sweep draws loadings,
         noise variances, scores, labels, sticks and column variances in turn.
@@ -105,6 +110,8 @@ class GibbsCSP(BaseCSP):
         Selected method and initialization diagnostics. For the official
         and prior starts, ``initialization_info_["initial_active_factors"]``
         counts the starting slab allocations before the first Gibbs update.
+        The prior_mean_precision start records ``initial_column_std`` and
+        first samples allocation labels during the first sweep.
         Spectral-varimax diagnostics include rank, number of tail columns,
         column order and varimax iterations.
     runtime_sec_ : float
