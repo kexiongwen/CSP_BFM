@@ -90,8 +90,8 @@ columns have not already been centered.
 ## Initialization
 
 Both `GS_CSP` and `GibbsCSP` default to `initialization="official"`.
-Other options are `"prior"`, `"prior_mean_variance"`, `"prior_mean_precision"` and
-`"spectral_varimax"`. All five use the caller's fixed truncation `H` and accept data of shape
+Pass `initialization="spectral_varimax"` for a data-dependent start.
+Both starts use the caller's fixed truncation `H` and accept data of shape
 `(n, p)` with `n >= 2`, `p >= 1` and finite float32 values.
 
 ### Official start
@@ -102,6 +102,8 @@ column. The initial label weights are uniform. Every label starts at
 `H` in the authors' one-based indexing, giving an initial active count
 of `H - 1`. The first loading update uses the initial scores and variances.
 The first posterior count comes from labels sampled later in that sweep.
+`init_seed` (default `2026`) controls the official start independently of the
+Gibbs `seed`. This start accepts constant columns.
 [Authors' R initialization](https://github.com/siriolegramanti/CUSP/blob/593806f4c91871512c19d1894beaa7ae2fd08fe0/cusp.R#L38-L46)
 
 Every mode uses the same sweep order as the authors. Draw the loadings,
@@ -111,87 +113,10 @@ sampled using the loadings from that same sweep. `n_iter` counts complete
 sweeps beginning with the first loading update.
 [Authors' Gibbs updates](https://github.com/siriolegramanti/CUSP/blob/593806f4c91871512c19d1894beaa7ae2fd08fe0/cusp.R#L55-L110)
 
-### Prior start
-
-1. Draw each observation's factor scores independently from the standard
-   multivariate normal.
-2. Draw the beta sticks, then sample each column's label from the resulting
-   stick weights. Spike columns get variance `theta_inf` and slab columns
-   draw their variance from `IG(a_theta, b_theta)`. The last column is a spike.
-3. Draw each variable's noise variance independently from `IG(a_sigma, b_sigma)`.
-   The first sweep uses these scores, column variances and noise variances
-   in the Gaussian loading update.
-
-`init_seed` (default `2026`) controls the entire prior start independently
-of the Gibbs `seed`. This start accepts constant columns.
-After fitting, `gs.initialization_method_` records the
-method and `gs.initialization_info_["initial_active_factors"]` counts the
-starting slab columns. Use `gs.H_star_samples_` for counts from retained
-posterior draws.
-
-### Prior mean variance start
-
-Use `initialization="prior_mean_variance"` to initialize column variances
-and stick fractions at their prior means. The slab mean is finite only for
-`a_theta > 1`. For one-based column indices, the marginal slab probability is
-
-$$
-q_h = \Pr(z_h > h) =
-\begin{cases}
-(\alpha/(1+\alpha))^h & h < H,\\
-0 & h = H.
-\end{cases}
-$$
-
-The first loading update uses the square root of the marginal mean variance
-
-$$
-\theta_h^{(0)} = E[\theta_h]
-= (1-q_h)\theta_\infty + q_h\frac{b_\theta}{a_\theta-1},
-\qquad D_h^{(0)} = \sqrt{\theta_h^{(0)}}.
-$$
-
-The initial stick fractions are $v_l^{(0)}=1/(1+\alpha)$ for $l<H$.
-The last label receives all remaining mass, so the last column variance
-is exactly $\theta_\infty$. With the same `init_seed`, the scores and
-noise variances match the `"prior"` start. The first sweep samples labels
-from the new loadings and these initial stick weights, then draws fresh
-sticks and column variances. As for the mean precision start below,
-`initial_column_std` records the initial scales. There is no
-`initial_active_factors` count before the first label draw.
-
-```python
-gs = GibbsCSP(H=10, initialization="prior_mean_variance", seed=2025).fit(X)
-print(gs.initialization_info_["initial_column_std"])
-```
-
-### Prior mean precision start
-
-Use `initialization="prior_mean_precision"` to initialize each column's
-precision at its prior mean. With the same `init_seed`, the scores, sticks
-and noise variances match the `"prior"` start. Using the same marginal
-slab probabilities $q_h$ defined above, the initial scales satisfy
-
-$$
-\theta_h^{(0)} = \frac{1}{E[\theta_h^{-1}]}
-= \left(\frac{1-q_h}{\theta_\infty}+q_h\frac{a_\theta}{b_\theta}\right)^{-1},
-\qquad D_h^{(0)} = \sqrt{\theta_h^{(0)}}.
-$$
-
-This fixes the last variance at $\theta_\infty$. The first sweep samples
-labels using the new loadings and the initial random sticks, then updates
-sticks and column variances as usual.
-
-```python
-gs = GibbsCSP(H=10, initialization="prior_mean_precision", seed=2025).fit(X)
-print(gs.initialization_info_["initial_column_std"])
-```
-
 ### Spectral-varimax start
 
-For the previous data-dependent start, pass
-`initialization="spectral_varimax"`. It uses the prepared float32 data
-and the following procedure, adapted from [LH_BFM](https://github.com/kexiongwen/LH_BFM).
+The spectral start uses the prepared float32 data and the following
+procedure, adapted from [LH_BFM](https://github.com/kexiongwen/LH_BFM).
 
 1. A host-side float64 thin SVD retains `r = min(H, numerical_rank(X))`
    directions, using the float32 rank tolerance
@@ -252,9 +177,8 @@ $\alpha=5$, $a_\theta=b_\theta=2$, $\theta_\infty=0.05$, and
 $(a_\sigma,b_\sigma)=(1,0.3)$, matching the paper's simulation settings.
 
 > [!NOTE]
-> - `a_theta > 1` is required for the paper's Theorem 2 and for the
->   `"prior_mean_variance"` start. For `0 < a_theta <= 1`, that start raises
->   `ValueError`. Other starts issue a `RuntimeWarning` and can still run.
+> - `a_theta > 1` is required for the paper's Theorem 2. For
+>   `0 < a_theta <= 1`, the sampler issues a `RuntimeWarning` and can still run.
 > - `H = p + 1` is the conservative truncation; larger `H` issues a
 >   `RuntimeWarning` (paper §3.3). Monitor `E(π_H) = 1 - (α/(1+α))^H` to check
 >   that `H` is large enough.

@@ -45,8 +45,7 @@ class GibbsCSP(BaseCSP):
     a_theta, b_theta : float
         IG(a_theta, b_theta) slab hyperparameters of the spike-and-slab
         prior on theta_h; the defaults (2, 2) satisfy the paper's
-        Theorem 2 condition a_theta > 1. The prior_mean_variance start
-        requires this condition for a finite slab mean.
+        Theorem 2 condition a_theta > 1.
     theta_inf : float
         Spike variance theta_infty (NOT a standard deviation).  Paper
         default 0.05.
@@ -67,31 +66,15 @@ class GibbsCSP(BaseCSP):
     verbose : bool, default True
         Print progress about every 10% of the sweeps.
     init_seed : nonnegative int, default 2026
-        Seed for the official and all prior-based starts, independent of
+        Seed for the official start, independent of
         the Gibbs seed. In spectral-varimax mode it controls only the
         loading columns beyond the numerical data rank.
-    initialization : str, default "official"
-        Select "official", "prior", "prior_mean_variance", "prior_mean_precision"
-        or "spectral_varimax".
-
+    initialization : {"official", "spectral_varimax"}, default "official"
         The official start draws independent standard normal loadings and
         scores, sets every noise and column variance to one, and gives
         each label weight ``1/H``. Every initial label selects the last
-        component, so the initial active count is ``H - 1``.
-
-        The prior start draws scores, sticks, labels, column variances and
-        noise variances from their joint prior and uses those scores and
-        scales for the first loading update.
-
-        The prior_mean_variance start keeps the prior scores and noise
-        variances. It initializes each loading variance at E[theta_h],
-        with a forced final spike, and each nonterminal stick fraction
-        at its mean 1/(1+alpha).
-
-        The prior_mean_precision start keeps the prior scores, sticks and
-        noise variances. It sets the first loading precision in each column
-        to the marginal prior mean E[1/theta_h], with a forced final spike.
-        These four starts support constant data columns.
+        component, so the initial active count is ``H - 1``. This start
+        supports constant data columns.
 
         The spectral-varimax start uses rotated SVD loadings and residual
         variances to draw the initial scores and column scales. It requires
@@ -117,10 +100,8 @@ class GibbsCSP(BaseCSP):
         The seed actually used.
     initialization_method_, initialization_info_ : str, dict
         Selected method and initialization diagnostics. For the official
-        and prior starts, ``initialization_info_["initial_active_factors"]``
-        counts the starting slab allocations before the first Gibbs update.
-        The two prior mean starts record ``initial_column_std`` and first
-        sample allocation labels during the first sweep.
+        start, ``initialization_info_["initial_active_factors"]`` counts
+        the starting slab allocations before the first Gibbs update.
         Spectral-varimax diagnostics include rank, number of tail columns,
         column order and varimax iterations.
     runtime_sec_ : float
