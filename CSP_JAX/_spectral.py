@@ -18,6 +18,14 @@ _NOISE_FLOOR_FRACTION = 0.05
 _TAIL_ENERGY_FRACTION = 0.01
 
 
+def _thin_svd_with_rank(X64):
+    """Use the same float32 rank criterion for both data-driven starts."""
+    _, singular_values, right_vectors = np.linalg.svd(X64, full_matrices=False)
+    tolerance = max(X64.shape) * np.finfo(_DTYPE).eps * singular_values[0]
+    rank = int(np.count_nonzero(singular_values > tolerance))
+    return singular_values, right_vectors, rank, float(tolerance)
+
+
 def _positive_floating(values, name):
     """Require finite, normal positive scales in inference precision."""
     with np.errstate(over="ignore", under="ignore", invalid="ignore"):
@@ -89,9 +97,9 @@ def spectral_seeds(X, H, *, seed=2026):
             "these variables before fitting."
         )
 
-    _, singular_values, right_vectors = np.linalg.svd(X64, full_matrices=False)
-    rank_tolerance = max(n, p) * np.finfo(_DTYPE).eps * singular_values[0]
-    numerical_rank = int(np.count_nonzero(singular_values > rank_tolerance))
+    singular_values, right_vectors, numerical_rank, rank_tolerance = (
+        _thin_svd_with_rank(X64)
+    )
     r = min(H, numerical_rank)
     if r < 1:
         raise ValueError(

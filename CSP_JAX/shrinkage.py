@@ -155,6 +155,14 @@ def z_logits(
     return dens + _log_omega(V)[None, :]
 
 
+def _slab_variances(key, B, a_theta, b_theta):
+    """Draw the inverse-gamma conditional for each supplied loading column."""
+    p, n_cols = B.shape
+    rate = b_theta + 0.5 * jnp.sum(B * B, axis=0)
+    return rate / jax.random.gamma(key, a_theta + 0.5 * p,
+                                   shape=(n_cols,), dtype=_F32)
+
+
 def shrinkage(
     key: jax.Array,
     B: jax.Array,
@@ -228,9 +236,7 @@ def shrinkage(
     # keeps sqrt(theta_inf) on the spiked ones.  theta = rate / g with
     # g ~ Ga(shape, 1) is the reciprocal-gamma identity for the IG draw.
     active = Z > h_idx                               # slab: z_h > h
-    rate = b_theta + 0.5 * jnp.sum(B * B, axis=0)
-    theta = rate / jax.random.gamma(key_t, a_theta + 0.5 * p,
-                                    shape=(H,), dtype=_F32)
+    theta = _slab_variances(key_t, B, a_theta, b_theta)
     col_std = jnp.where(active, jnp.sqrt(theta), jnp.sqrt(theta_inf))
 
     return jnp.broadcast_to(col_std, (p, H)), V_new, Z

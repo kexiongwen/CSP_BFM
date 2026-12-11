@@ -26,8 +26,8 @@ Rotation-Sign-Permutation (RSP) post-processing for factor switching.
 - **Exact Gibbs sampler** — every block is an exact full conditional (whitened
   perturb-and-solve for the factors and loadings, conjugate updates elsewhere);
   no Metropolis–Hastings tuning.
-- **Reproducibility** — the same initialization method, `seed` and
-  `init_seed` reproduce the chain on the same backend.
+- **Reproducibility** — for fixed data and settings, specify both `seed`
+  and `init_seed` to reproduce the chain on the same backend.
 - **sklearn-style estimator** — fitted accessors, credible-interval dimension
   rule, RSP alignment, on-demand factor scores, Monte Carlo moments of `Σ`.
 - **Optional diagnostics** — per-entry ESS via ArviZ.
@@ -90,9 +90,12 @@ columns have not already been centered.
 ## Initialization
 
 Both `GS_CSP` and `GibbsCSP` default to `initialization="official"`.
-Pass `initialization="spectral_varimax"` for a data-dependent start.
-Both starts use the caller's fixed truncation `H` and accept data of shape
-`(n, p)` with `n >= 2`, `p >= 1` and finite float32 values.
+For a data-dependent start, choose `"spectral_varimax"` or `"ppca"`.
+All three keep the caller's fixed truncation `H` and require data of shape
+`(n, p)` with `n >= 2`, `p >= 1` and finite values after float32 conversion.
+The data-dependent starts use the same prepared matrix as the sampler.
+Center the data before calling `GS_CSP` or use `GibbsCSP(H=10, center=True)`
+if centering is needed.
 
 ### Official start
 
@@ -140,6 +143,64 @@ The spectral procedure requires nonconstant
 columns, a resolved singular direction, and representable float32 starting
 scales. Its `initialization_info_` records rank, tail size, column
 permutation and varimax diagnostics.
+
+### Probabilistic PCA (PPCA) start
+
+Use `initialization="ppca"` to seed the chain with principal directions
+and a common noise variance. The optional `ppca_q` sets the initial active
+count. Subsequent sweeps update the labels and each variable's noise
+variance as usual. These examples use the centered `X` from the quick start.
+
+```python
+out = GS_CSP(X, H=10, initialization="ppca", seed=2025)  # automatic q
+gs = GibbsCSP(H=10, initialization="ppca", ppca_q=3, seed=2025).fit(X)
+print(gs.initialization_info_)
+```
+
+The initializer computes a float64 thin SVD $X=U\,\mathrm{diag}(d_i)V^\top$
+on the host. As in the spectral-varimax start, the numerical rank $r$
+counts singular values above `max(n, p) * eps_float32 * d_max`.
+Individual columns may be constant, but
+$r\ge 2$ is required. The default `ppca_q=None` selects
+$q=\min(H-1,r-1)$. An explicit value must be an integer between 1 and
+this bound, inclusive. Supplying a value other than `None` with another
+initialization method raises `ValueError`.
+
+Write $\lambda_i=d_i^2/n$, padding the spectrum with zeros through $p$
+when $p>n$. The common noise variance and the initial loading columns are
+
+$$
+\sigma_0^2 = \frac{\sum_{i=q+1}^{p}\lambda_i}{p-q},
+\qquad
+B^{(0)}_{\cdot h} =
+\begin{cases}
+V_{\cdot h}\sqrt{\lambda_h-\sigma_0^2}, & 1\le h\le q,\\
+0, & q<h\le H.
+\end{cases}
+$$
+
+The start requires a finite float32 noise variance of at least
+`np.sqrt(np.finfo(np.float32).tiny)`. The columns stay in SVD order without
+rotation or further sorting. Tied eigenvalues can give a zero loading
+column even among the first $q$ directions.
+
+Initial label weights are uniform and every label is $q+1$ in one-based
+indexing, so $H_0^*=q$. For $h\le q$, the sampler draws
+$\theta_h\sim\operatorname{IG}(a_\theta+p/2,b_\theta+\lVert B^{(0)}_{\cdot h}\rVert_2^2/2)$.
+The remaining columns start at $\theta_\infty$. The sampler also draws
+scores conditional on the initial loadings, noise variance and data.
+These two draws use separate keys from `init_seed` (default `2026`).
+The Gibbs `seed` controls the subsequent sweeps independently.
+
+The first sweep redraws all loadings before sampling labels. Its active
+count can differ from $q$ immediately. Use `initial_active_factors` in the
+initialization diagnostics to inspect the starting count. The `H_star`
+chain contains only retained sweeps.
+
+`out["initialization_info"]` and `gs.initialization_info_` report
+`method`, `seed` (the initialization seed), `ppca_q`, `ppca_q_auto`,
+`noise_variance`, `numerical_rank`, `rank_tolerance`, `tail_columns`
+and `initial_active_factors`.
 
 ## Model
 
@@ -215,9 +276,10 @@ scores = gs.sample_factors(X, return_eta=True, return_eta_aligned=True, seed=123
 
 ## Numerical design
 
-- float32 end-to-end. All sampled systems are `I + PSD` by construction and
-  solved by plain Cholesky; the factor/loading blocks use whitened
-  perturb-and-solve.
+- The Gibbs chain runs in float32. The data-dependent initializers
+  compute the SVD in float64. All sampled systems are `I + PSD` by
+  construction and use plain Cholesky solves. The factor and loading
+  blocks use whitened perturb-and-solve.
 - The `z` step works in log space (no exponentiation); `log ω` is assembled from
   an exclusive cumsum of clamped sticks; the Student-t normalizer is computed
   host-side in float64.
@@ -233,6 +295,7 @@ scores = gs.sample_factors(X, return_eta=True, return_eta_aligned=True, seed=123
 CSP_JAX/
 ├── GS_CSP.py            # sampler driver
 ├── _spectral.py         # spectral-varimax loading and noise initialization
+├── _ppca.py             # PPCA loading and noise initialization
 ├── eta_sample.py B_sample.py Sigma2_sample.py shrinkage.py   # Gibbs blocks
 ├── base.py gibbs.py     # BaseCSP / GibbsCSP estimator
 ├── ESS.py _posterior.py _factor_scores.py

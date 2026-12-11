@@ -66,10 +66,10 @@ class GibbsCSP(BaseCSP):
     verbose : bool, default True
         Print progress about every 10% of the sweeps.
     init_seed : nonnegative int, default 2026
-        Seed for the official start, independent of
-        the Gibbs seed. In spectral-varimax mode it controls only the
-        loading columns beyond the numerical data rank.
-    initialization : {"official", "spectral_varimax"}, default "official"
+        Seed for the official start and the PPCA variance and score
+        draws, independent of the Gibbs seed. In spectral-varimax mode it
+        controls only the loading columns beyond the numerical data rank.
+    initialization : {"official", "spectral_varimax", "ppca"}, default "official"
         The official start draws independent standard normal loadings and
         scores, sets every noise and column variance to one, and gives
         each label weight ``1/H``. Every initial label selects the last
@@ -80,8 +80,18 @@ class GibbsCSP(BaseCSP):
         variances to draw the initial scores and column scales. It requires
         nonconstant data columns and a resolved singular direction.
 
+        The PPCA start uses unrotated principal loadings, zero padding
+        and a common noise variance. It draws initial scores and slab
+        variances conditionally. The prepared data must have numerical
+        rank at least two and a finite float32 residual variance at least
+        as large as the Gaussian solvers' variance floor.
+
         Every mode uses the authors' Gibbs order. Each sweep draws loadings,
         noise variances, scores, labels, sticks and column variances in turn.
+    ppca_q : int or None, default None
+        Initial number of slab columns for PPCA. With numerical rank r,
+        choose an integer in [1, min(H - 1, r - 1)] or leave None for the
+        upper bound. Other initialization methods require None.
 
     Attributes
     ----------
@@ -100,8 +110,10 @@ class GibbsCSP(BaseCSP):
         The seed actually used.
     initialization_method_, initialization_info_ : str, dict
         Selected method and initialization diagnostics. For the official
-        start, ``initialization_info_["initial_active_factors"]`` counts
+        and PPCA starts, ``initialization_info_["initial_active_factors"]`` counts
         the starting slab allocations before the first Gibbs update.
+        PPCA also reports ppca_q, ppca_q_auto, noise_variance,
+        numerical_rank, rank_tolerance and tail_columns.
         Spectral-varimax diagnostics include rank, number of tail columns,
         column order and varimax iterations.
     runtime_sec_ : float
@@ -194,6 +206,7 @@ class GibbsCSP(BaseCSP):
         verbose=True,
         init_seed=2026,
         initialization="official",
+        ppca_q=None,
     ):
         super().__init__(
             H, alpha=alpha, a_theta=a_theta, b_theta=b_theta,
@@ -207,6 +220,7 @@ class GibbsCSP(BaseCSP):
         self.verbose = verbose
         self.init_seed = init_seed
         self.initialization = initialization
+        self.ppca_q = ppca_q
 
     def _fit_arrays(self, Xc):
         # Posterior-moment cache (Sigma_mc_/Sigma_var_/...); a new fit must
@@ -229,6 +243,7 @@ class GibbsCSP(BaseCSP):
             verbose=self.verbose,
             init_seed=self.init_seed,
             initialization=self.initialization,
+            ppca_q=self.ppca_q,
         )
         self.raw_output_ = out
         self.B_samples_ = out["B"]

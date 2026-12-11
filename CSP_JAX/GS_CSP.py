@@ -33,9 +33,9 @@ This is Algorithm 1 of the paper (fixed truncation H).  Algorithm 2
 is typically enough (see Section 3.3 and Table 1 of the paper).
 
 JAX engineering (ported from GS_LH_JAX):
-* Single precision (float32) throughout: X is coerced on entry and
-  every module derives its dtype from it.
-* The official start uses `init_seed` independently
+* The chain runs in float32. Data-driven starts use host float64 SVD
+  on the same prepared float32 input.
+* The official and PPCA starts use `init_seed` independently
   of the sweep seed. Spectral-varimax uses `init_seed` for surplus
   columns and a separate child of the Gibbs key for its initial
   conditional draws.
@@ -68,15 +68,16 @@ import numpy as np
 
 from .B_sample import B_sample
 from .eta_sample import eta_sample
-from .shrinkage import make_log_t_constant, shrinkage
+from .shrinkage import _slab_variances, make_log_t_constant, shrinkage
 from .Sigma2_sample import sigma2_sample
+from ._ppca import ppca_seeds
 from ._spectral import spectral_seeds
 
 __all__ = ["GS_CSP"]
 
 _F32 = jnp.float32
 _EPS = jnp.finfo(_F32).eps
-_INITIALIZATIONS = ("official", "spectral_varimax")
+_INITIALIZATIONS = ("official", "spectral_varimax", "ppca")
 
 # Sweeps per lax.scan chunk (see _chunk_sizes): bounds device-side
 # draw storage per chunk and gives one progress report / finiteness
@@ -112,23 +113,50 @@ def _initialization_key(init_seed):
     return jax.random.fold_in(jax.random.PRNGKey(seed_words[0]), seed_words[1])
 
 
+def _uniform_stick(H):
+    # With weights 1/H, split l takes 1/(H-l+1) of the remaining stick
+    # (one-based l). _log_omega assigns the entire residual to the last label.
+    v = 1.0 / jnp.arange(H, 1, -1, dtype=_F32)
+    return jnp.concatenate([v, jnp.zeros((1,), dtype=_F32)])
+
+
 def _official_initial_state(X, H, init_seed):
     """Authors' R starting values at the caller's fixed truncation."""
     n, p = X.shape
     k_B, k_eta = jax.random.split(_initialization_key(init_seed))
-    # With weights 1/H, split l takes 1/(H-l+1) of the remaining stick
-    # (one-based l). _log_omega assigns the entire residual to the last label.
-    v = 1.0 / jnp.arange(H, 1, -1, dtype=_F32)
     state = _State(
         B=jax.random.normal(k_B, (p, H), dtype=_F32),
         sigma2=jnp.ones((p,), dtype=_F32),
         eta=jax.random.normal(k_eta, (H, n), dtype=_F32),
         D=jnp.ones((H,), dtype=_F32),
-        V=jnp.concatenate([v, jnp.zeros((1,), dtype=_F32)]),
+        V=_uniform_stick(H),
         Z=jnp.full((H,), H - 1, dtype=jnp.int32),
     )
     info = {"method": "official", "seed": int(init_seed), "initial_active_factors": H - 1}
     return state, info
+
+
+def _ppca_initial_state(X, H, init_seed, ppca_q, a_theta, b_theta, theta_inf):
+    """Carry PPCA into the first loading draw through eta, D and sigma2."""
+    k_theta, k_eta = jax.random.split(_initialization_key(init_seed))
+    B0, sigma2_0, info = ppca_seeds(X, H, ppca_q=ppca_q)
+    B, sigma2 = jnp.asarray(B0), jnp.asarray(sigma2_0)
+    q = info["ppca_q"]
+    # All zero-based labels equal q, so exactly columns 0..q-1 are slab.
+    # Calling shrinkage here would resample those labels and the stick.
+    Z = jnp.full((H,), q, dtype=jnp.int32)
+    slab = _slab_variances(k_theta, B[:, :q], a_theta, b_theta)
+    theta = jnp.concatenate([slab, jnp.full((H - q,), theta_inf, dtype=_F32)])
+    D = jnp.sqrt(theta).astype(_F32)
+    eta = eta_sample(k_eta, X, B, sigma2)
+    scales = np.asarray(D)
+    if not (np.isfinite(eta).all() and np.isfinite(scales).all() and (scales > 0).all()):
+        raise ValueError(
+            "PPCA requires finite initial scores and positive finite column "
+            "scales in float32; check the data scale and hyperparameters"
+        )
+    info.update(seed=int(init_seed), initial_active_factors=q)
+    return _State(B, sigma2, eta, D, _uniform_stick(H), Z), info
 
 
 def _sweep(state, key, X, alpha, a_theta, b_theta, theta_inf, constant,
@@ -225,6 +253,7 @@ def GS_CSP(
     verbose: bool = True,
     init_seed: int = 2026,
     initialization: str = "official",
+    ppca_q: int | None = None,
 ) -> dict:
     r"""Gibbs sampler for the Bayesian factor model with the cumulative
     shrinkage process prior (JAX, float32).
@@ -283,10 +312,15 @@ def GS_CSP(
         Print progress about every 10% of the sweeps (reports are
         emitted at chunk boundaries, so small runs print less often).
     init_seed : nonnegative int, default 2026
-        Controls the official start independently of the Gibbs seed. Under
-        "spectral_varimax", controls only surplus loading columns.
-    initialization : {"official", "spectral_varimax"}, default "official"
+        Controls the official start and PPCA's conditional variance and
+        score draws independently of the Gibbs seed. In spectral-varimax
+        mode, controls only surplus loading columns.
+    initialization : {"official", "spectral_varimax", "ppca"}, default "official"
         Selects the state before the first Gibbs sweep.
+    ppca_q : int or None, default None
+        Initial active count for "ppca". Defaults to min(H - 1, r - 1),
+        where r is the numerical rank of the prepared data. Requires r >= 2
+        and 1 <= ppca_q <= min(H - 1, r - 1). Must be None for other starts.
 
     Returns
     -------
@@ -305,8 +339,9 @@ def GS_CSP(
         "seed"    : the seed actually used;
         "initialization_method" : selected initialization method;
         "initialization_info" : method and initialization seed, plus
-                    initial_active_factors for the official start or rank,
-                    tail, ordering and rotation for the spectral start;
+                    start-specific diagnostics. PPCA reports ppca_q,
+                    ppca_q_auto, numerical_rank, rank_tolerance, tail_columns,
+                    noise_variance and initial_active_factors;
         "runtime_sec" : wall-clock seconds of the scan loop (excludes
                     the ahead-of-time JIT compilation).
 
@@ -319,6 +354,13 @@ def GS_CSP(
     the residual second moments with a five-percent floor for sigma_j^2.
     It samples initial scores and shrinkage parameters conditional on these
     loadings, so the first loading update uses the spectral starting point.
+
+    PPCA uses principal loadings without rotation and a common residual
+    variance, which must be finite in float32 and at least sqrt(tiny).
+    The first q columns start in the slab, with conditional inverse-gamma
+    variances. The other loadings start at zero with spike variance.
+    Uniform weights and conditional scores complete the start. The first
+    sweep updates all H columns and each variable's noise variance.
 
     Numerical safety: all sampled systems are I + PSD by construction;
     the stick is clamped to (eps, 1 - eps) inside shrinkage; every
@@ -366,6 +408,8 @@ def GS_CSP(
         raise ValueError(
             f"initialization must be one of {_INITIALIZATIONS}, got {initialization!r}"
         )
+    if ppca_q is not None and initialization != "ppca":
+        raise ValueError('ppca_q requires initialization="ppca"')
     if a_theta <= 1.0:
         warnings.warn(
             f"a_theta = {a_theta} violates the condition a_theta > 1 of "
@@ -410,6 +454,10 @@ def GS_CSP(
     # ---- initialize ---------------------------------------------------------
     if initialization == "official":
         state, initialization_info = _official_initial_state(X, H, init_seed)
+    elif initialization == "ppca":
+        state, initialization_info = _ppca_initial_state(
+            X, H, init_seed, ppca_q, a_theta, b_theta, theta_inf,
+        )
     else:
         B_seed, sigma2_seed, initialization_info = spectral_seeds(X, H, seed=init_seed)
         B = jnp.asarray(B_seed, dtype=_F32)
