@@ -11,21 +11,14 @@ independently from their Gaussian full conditional
     S   = (I_H + B^T Omega^{-1} B)^{-1},
     m_i = S B^T Omega^{-1} x_i.
 
-This conditional is identical to that of the L_{1/2} factor model, so
-the module is a port of GS_LH_JAX/eta_sample.py; only the notation (H
-for the truncation index) differs.
+Write C = B^T Omega^{-1/2} and factor the precision as
+L L^T = I_H + C C^T.  With r_i = B^T Omega^{-1} x_i, draw
 
-Sampling scheme: perturb-and-solve (Rue & Held, 2005, GMRF sampling).
-With C = B^T Omega^{-1/2}, Lambda = C C^T + I_H and z1 ~ N(0, I_p),
-z2 ~ N(0, I_H),
+    eta_i = L^{-T} (L^{-1} r_i + z_i),   z_i ~ N(0, I_H).
 
-    Lambda^{-1} (B^T Omega^{-1} x_i + C z1 + z2) ~ N_H(m_i, S),
-
-an EXACT draw: the precision system Lambda is I + PSD by construction,
-so it is solved by plain Cholesky with no fallback branch.  One
-factorization produces all n draws simultaneously, and the data and
-noise contributions are folded into a single matmul via
-C (x_i/s + z1_i) = B^T Omega^{-1} x_i + C z1_i.
+The covariance is L^{-T} L^{-1} = S and the mean is S r_i.  All n
+columns share the same factorization.  The only random array has
+shape (H, n).
 
 Orientation: the latent factors are returned as a (H, n) matrix whose
 ith COLUMN is eta_i (transpose of the paper's n x H eta matrix); this
@@ -60,9 +53,7 @@ def eta_sample(
     sigma2 : array-like, shape (p,)
         DIAGONAL VARIANCES sigma_j^2 of Omega.  Floored at
         tiny ** 0.5 (i.e. sigma_j >= tiny ** 0.25) before the square
-        root, so a perfect fit cannot overflow the divisions or the
-        C @ C.T product; the perturbation binds only below
-        ~1.1e-19 in float32.
+        root.  This floor is approximately 1.1e-19 in float32.
 
     Returns
     -------
@@ -74,27 +65,15 @@ def eta_sample(
     B = jnp.asarray(B, dtype=_F32)
     sigma2 = jnp.asarray(sigma2, dtype=_F32)
 
-    n = X.shape[0]
-    # sigma_j >= tiny**0.25: one more squaring happens in C @ C.T, and
-    # (B / tiny**0.25)^2 ~ 9e18 per entry, summed over p stays ~1e22,
-    # far below the 3.4e38 float32 ceiling.
     s = jnp.sqrt(jnp.maximum(sigma2, jnp.finfo(_F32).tiny ** 0.5))
 
     C = B.T / s                              # B^T Omega^{-1/2},  (H, p)
     Lam = C @ C.T
     Lam = Lam + jnp.eye(B.shape[1], dtype=_F32)      # Lam = C C^T + I_H
 
-    # Perturbed right-hand side folded into ONE matmul:
-    #   rhs_i = C (x_i / s + z1_i) + z2_i
-    #         = B^T Omega^{-1} x_i + C z1_i + z2_i,
-    # whose noise covariance is C C^T + I = Lam, so the solved output
-    # has covariance Lam^{-1} = S around the exact mean.
-    key_z1, key_z2 = jax.random.split(key)
-    z1 = jax.random.normal(key_z1, X.shape, dtype=_F32)
-    E2 = z1 + X * (1.0 / s)[None, :]         # x_i / s + z1_i,   (n, p)
-    rhs = C @ E2.T + jax.random.normal(key_z2, (B.shape[1], n), dtype=_F32)
-
-    # Plain Cholesky: Lam = I + PSD by construction, so no fallback
-    # branch.  The driver audits finiteness of the chain per chunk.
+    # Scale the H x p loadings so X can enter the product directly.
+    rhs = (C / s) @ X.T                      # B^T Omega^{-1} X^T, (H, n)
     L = jnp.linalg.cholesky(Lam)
-    return jsla.cho_solve((L, True), rhs)
+    y = jsla.solve_triangular(L, rhs, lower=True)
+    z = jax.random.normal(key, rhs.shape, dtype=_F32)
+    return jsla.solve_triangular(L, y + z, lower=True, trans="T")

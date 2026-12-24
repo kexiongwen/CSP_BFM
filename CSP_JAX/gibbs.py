@@ -39,9 +39,8 @@ class GibbsCSP(BaseCSP):
         At most ``H - 1`` factors can be active, since the Hth column is
         spiked by construction.
     alpha : float, default 5.0
-        CSP concentration parameter: the prior expected number of
-        active factors in the infinite process, before truncation.
-        The paper used 5.
+        Prior expected number of active factors before truncation.
+        Must be in the positive normal float32 range.
     a_theta, b_theta : float
         IG(a_theta, b_theta) slab hyperparameters of the spike-and-slab
         prior on theta_h; the defaults (2, 2) satisfy the paper's
@@ -148,8 +147,9 @@ class GibbsCSP(BaseCSP):
     raw_output_ : dict
         The driver's output, including initialization diagnostics and the
         scores (``eta_last``), column standard deviations (``D_last``),
-        stick fractions (``V_last``) and active count (``H_star_last``)
-        from the final completed sweep. These use the raw coordinates.
+        stick fractions (``V_last``), free stick log odds (``stick_logits_last``)
+        and active count (``H_star_last``) from the final completed sweep.
+        Use the log odds when float32 fractions round to 0 or 1.
         Thinning can place the last retained draw before that sweep.
 
     Examples

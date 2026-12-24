@@ -28,7 +28,7 @@ def test_initialization_thinning_and_final_sweep(method):
     # Keep sweeps 4 and 6. Terminal diagnostics must still describe sweep 7.
     for field in ("B", "sigma2", "H_star"):
         np.testing.assert_array_equal(fit.raw_output_[field], full[field][[3, 5]])
-    for field in ("D_last", "eta_last", "V_last", "H_star_last"):
+    for field in ("D_last", "eta_last", "V_last", "stick_logits_last", "H_star_last"):
         np.testing.assert_array_equal(fit.raw_output_[field], full[field])
     assert full["H_star_last"] == full["H_star"][-1]
 
@@ -76,7 +76,8 @@ def test_manual_ppca_matches_centered_driver_and_preserves_fit_on_failure():
     assert fit.initialization_info_ == out["initialization_info"]
     assert fit.initialization_info_["initial_active_factors"] == 2
     assert not fit.initialization_info_["ppca_q_auto"]
-    for field in ("B", "sigma2", "H_star", "eta_last", "D_last", "V_last"):
+    for field in ("B", "sigma2", "H_star", "eta_last", "D_last", "V_last",
+                  "stick_logits_last"):
         np.testing.assert_array_equal(fit.raw_output_[field], out[field])
     previous = fit.raw_output_
     with pytest.raises(ValueError, match="rank"):

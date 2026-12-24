@@ -579,6 +579,7 @@ def save_csp_result(
         "mcse_covariance_diag": sampling["mcse_covariance_diag"],
         "D_last": estimator.raw_output_["D_last"],
         "V_last": estimator.raw_output_["V_last"],
+        "stick_logits_last": estimator.raw_output_["stick_logits_last"],
         "eta_last": estimator.raw_output_["eta_last"],
         "H_star_last": estimator.raw_output_["H_star_last"],
         "hvg_names": metadata["hvg_names"],

@@ -39,19 +39,13 @@ JAX engineering (ported from GS_LH_JAX):
   of the sweep seed. Spectral-varimax uses `init_seed` for surplus
   columns and a separate child of the Gibbs key for its initial
   conditional draws.
-* The chain is executed as jax.lax.scan over the sweep keys, in
-  chunks of at most _CHUNK sweeps (bounded by a device-memory cap):
-  each chunk is ONE compiled XLA While loop with no Python dispatch
-  or host synchronization inside; between chunks the draws are copied
-  to the host (progress reports, finiteness audit).  Two compiled
-  runners are used -- burn-in (advances only) and collecting -- and
-  are compiled ahead of time via lower().compile(), so no compilation
-  is counted in runtime_sec.  Compilation is cached per distinct
-  chunk length across calls.
-* Posterior draws are stored on the host and returned as numpy
-  arrays.  Every chunk is audited for finiteness: all sampled systems
-  are I + PSD by construction, so a non-finite state signals a
-  numerical anomaly outside the guarded range and fails loudly.
+* Nested lax.scan loops execute complete groups of thin sweeps on
+  device. Only the final draw of each group is copied to the host.
+  Burn-in and any incomplete final group advance without collecting.
+  Each distinct chunk shape is compiled before timing the scan loop.
+* Device-side checks cover B, sigma2 and the free stick logits on every
+  sweep, and the remaining continuous state at chunk boundaries.
+  The host checks a single flag per chunk.
 
 Implementation: JAX-based, functional style.
 """
@@ -59,6 +53,7 @@ Implementation: JAX-based, functional style.
 import os
 import time
 import warnings
+from functools import partial
 from numbers import Integral
 from typing import NamedTuple
 
@@ -68,7 +63,13 @@ import numpy as np
 
 from .B_sample import B_sample
 from .eta_sample import eta_sample
-from .shrinkage import _slab_variances, make_log_t_constant, shrinkage
+from .shrinkage import (
+    _draw_stick_logits,
+    _slab_variances,
+    _stick_fractions,
+    make_log_t_constant,
+    shrinkage,
+)
 from .Sigma2_sample import sigma2_sample
 from ._ppca import ppca_seeds
 from ._spectral import spectral_seeds
@@ -76,12 +77,10 @@ from ._spectral import spectral_seeds
 __all__ = ["GS_CSP"]
 
 _F32 = jnp.float32
-_EPS = jnp.finfo(_F32).eps
 _INITIALIZATIONS = ("official", "spectral_varimax", "ppca")
 
-# Sweeps per lax.scan chunk (see _chunk_sizes): bounds device-side
-# draw storage per chunk and gives one progress report / finiteness
-# audit per chunk.
+# Target maximum sweeps between host checks. Keep a thinning group
+# intact even when thin exceeds this target.
 _CHUNK = 500
 # Cap on device-side collected draws per chunk, in bytes.
 _CHUNK_BYTES = 256 * 2 ** 20
@@ -92,14 +91,13 @@ class _State(NamedTuple):
     sigma2: jax.Array  # (p,)
     eta: jax.Array     # (H, n)
     D: jax.Array       # (H,) column standard deviations
-    V: jax.Array       # (H,) stick fractions; last is a placeholder
+    stick_logits: jax.Array  # (H-1,) log odds of the free sticks
     Z: jax.Array       # (H,) zero-based allocation labels
 
 
-def _initial_stick(key, H, alpha):
-    """Draw a truncated CSP stick; the last weight is the remaining mass."""
-    v = jax.random.beta(key, 1.0, alpha, shape=(H - 1,), dtype=_F32)
-    return jnp.concatenate([jnp.clip(v, _EPS, 1.0 - _EPS), jnp.zeros((1,), _F32)])
+def _initial_stick_logits(key, H, alpha):
+    """Draw the free Beta(1, alpha) sticks for the spectral start."""
+    return _draw_stick_logits(key, 1.0, alpha, H)
 
 
 def _initialization_key(init_seed):
@@ -113,11 +111,9 @@ def _initialization_key(init_seed):
     return jax.random.fold_in(jax.random.PRNGKey(seed_words[0]), seed_words[1])
 
 
-def _uniform_stick(H):
-    # With weights 1/H, split l takes 1/(H-l+1) of the remaining stick
-    # (one-based l). _log_omega assigns the entire residual to the last label.
-    v = 1.0 / jnp.arange(H, 1, -1, dtype=_F32)
-    return jnp.concatenate([v, jnp.zeros((1,), dtype=_F32)])
+def _uniform_stick_logits(H):
+    # Uniform label weights require v_l = 1/(H-l+1), odds 1/(H-l).
+    return -jnp.log(jnp.arange(H - 1, 0, -1, dtype=_F32))
 
 
 def _official_initial_state(X, H, init_seed):
@@ -129,7 +125,7 @@ def _official_initial_state(X, H, init_seed):
         sigma2=jnp.ones((p,), dtype=_F32),
         eta=jax.random.normal(k_eta, (H, n), dtype=_F32),
         D=jnp.ones((H,), dtype=_F32),
-        V=_uniform_stick(H),
+        stick_logits=_uniform_stick_logits(H),
         Z=jnp.full((H,), H - 1, dtype=jnp.int32),
     )
     info = {"method": "official", "seed": int(init_seed), "initial_active_factors": H - 1}
@@ -156,7 +152,7 @@ def _ppca_initial_state(X, H, init_seed, ppca_q, a_theta, b_theta, theta_inf):
             "scales in float32; check the data scale and hyperparameters"
         )
     info.update(seed=int(init_seed), initial_active_factors=q)
-    return _State(B, sigma2, eta, D, _uniform_stick(H), Z), info
+    return _State(B, sigma2, eta, D, _uniform_stick_logits(H), Z), info
 
 
 def _sweep(state, key, X, alpha, a_theta, b_theta, theta_inf, constant,
@@ -171,70 +167,53 @@ def _sweep(state, key, X, alpha, a_theta, b_theta, theta_inf, constant,
     B = B_sample(k_B, X, state.D, state.eta, state.sigma2)
     sigma2 = sigma2_sample(k_s2, X, B, state.eta, a_sigma, b_sigma)
     eta = eta_sample(k_eta, X, B, sigma2)
-    D, V, Z = shrinkage(k_sh, B, state.V, alpha, a_theta, b_theta, theta_inf,
-                        constant)
-    h_star = (Z > jnp.arange(Z.shape[0])).sum()
-    return _State(B, sigma2, eta, D[0], V, Z), (B, sigma2, h_star)
+    D, stick_logits, Z = shrinkage(
+        k_sh, B, state.stick_logits, alpha, a_theta, b_theta, theta_inf,
+        constant, logit_sticks=True,
+    )
+    return _State(B, sigma2, eta, D[0], stick_logits, Z)
 
 
-def _run_burn_impl(state, keys, X, alpha, a_theta, b_theta, theta_inf,
-                   constant, a_sigma, b_sigma):
-    """Advance the chain over a chunk of burn-in keys, collecting
-    nothing.  Returns only the final state."""
-    def f(state, k):
-        state, _ = _sweep(state, k, X, alpha, a_theta, b_theta, theta_inf,
-                          constant, a_sigma, b_sigma)
-        return state, None
+@partial(jax.jit, static_argnames=("thin",))
+def _run_chunk(state, keys, *args, thin):
+    """Advance every key in order. A None stride disables collection."""
+    def advance(carry, key):
+        current, valid = carry
+        current = _sweep(current, key, *args)
+        valid = (valid & jnp.isfinite(current.B).all()
+                 & jnp.isfinite(current.sigma2).all()
+                 & jnp.isfinite(current.stick_logits).all())
+        return (current, valid), None
 
-    state, _ = jax.lax.scan(f, state, keys)
-    return state
+    def collect(carry, group):
+        carry, _ = jax.lax.scan(advance, carry, group)
+        last, _ = carry
+        h_star = (last.Z > jnp.arange(last.Z.size)).sum(dtype=jnp.int32)
+        return carry, (last.B, last.sigma2, h_star)
 
+    if thin is None:
+        (state, valid), draws = jax.lax.scan(advance, (state, True), keys)
+    else:
+        groups = keys.reshape((-1, thin, *keys.shape[1:]))
+        (state, valid), draws = jax.lax.scan(collect, (state, True), groups)
 
-def _run_keep_impl(state, keys, X, alpha, a_theta, b_theta, theta_inf,
-                   constant, a_sigma, b_sigma):
-    """Advance the chain over a chunk of keys, collecting
-    (B, sigma2, H_star) of every sweep."""
-    def f(state, k):
-        state, draws = _sweep(state, k, X, alpha, a_theta, b_theta,
-                              theta_inf, constant, a_sigma, b_sigma)
-        return state, draws
-
-    return jax.lax.scan(f, state, keys)
-
-
-_run_burn = jax.jit(_run_burn_impl)
-_run_keep = jax.jit(_run_keep_impl)
+    valid = valid & jnp.isfinite(state.eta).all() & jnp.isfinite(state.D).all()
+    return state, valid, draws
 
 
-def _chunk_sizes(total: int, p: int, H: int) -> list[int]:
-    """Split `total` sweeps into chunk lengths bounded by _CHUNK and by
-    the per-chunk device memory cap _CHUNK_BYTES (the collecting
-    runner stores p*H + p floats and one int per sweep)."""
-    per_sweep = (p * H + p) * 4 + 4
-    chunk = max(1, min(_CHUNK, _CHUNK_BYTES // max(per_sweep, 1)))
-    sizes, left = [], total
-    while left > 0:
-        sizes.append(min(chunk, left))
-        left -= sizes[-1]
-    return sizes
-
-
-def _audit_host(arrs: tuple[np.ndarray, ...], upto: int) -> None:
-    """Finiteness audit of one host-side chunk.
-
-    All sampled systems are I + PSD by construction and the stick V is
-    clamped to (0, 1) by shrinkage, so a non-finite state signals a
-    numerical anomaly OUTSIDE the guarded range; fail loudly rather
-    than silently contaminating the chain.
-    """
-    if not all(np.isfinite(a).all() for a in arrs):
-        raise FloatingPointError(
-            f"non-finite sampler state detected in the chunk ending "
-            f"at sweep {upto}; the chain is numerically contaminated and "
-            "must be discarded. This should not happen (all systems are "
-            "I + PSD by construction) -- please report the data and "
-            "hyperparameters."
-        )
+def _chunk_plan(n_iter, burn_in, thin, p, H):
+    """Yield half-open key ranges and the collection stride for each chunk."""
+    # The memory budget applies to emitted draws, not to all sweeps.
+    draw_bytes = 4 * (p * H + p + 1)
+    groups = max(1, min(_CHUNK // thin, _CHUNK_BYTES // draw_bytes))
+    keep_end = n_iter - (n_iter - burn_in) % thin
+    for begin, end, size, stride in (
+        (0, burn_in, _CHUNK, None),
+        (burn_in, keep_end, groups * thin, thin),
+        (keep_end, n_iter, _CHUNK, None),
+    ):
+        for start in range(begin, end, size):
+            yield start, min(start + size, end), stride
 
 
 def GS_CSP(
@@ -283,9 +262,8 @@ def GS_CSP(
         RuntimeWarning.  E(pi_H) via eq. (2) of the paper can be
         monitored to check that H is large enough.
     alpha : float, default 5.0
-        CSP concentration parameter (must be > 0): the prior expected
-        number of active factors in the infinite process, before
-        truncation.  The paper used 5.
+        The prior expected number of active factors before truncation.
+        The log-Gamma sampler requires a positive normal float32 shape.
     a_theta, b_theta : float
         IG(a_theta, b_theta) slab of the spike-and-slab prior on
         theta_h.  a_theta > 1 is required by the paper's Theorem 2
@@ -334,7 +312,10 @@ def GS_CSP(
                     even when thinning skips that sweep;
         "D_last"  : (p, H) prior stds sqrt(theta_h) from the final
                     state;
-        "V_last"  : (H,) final stick (placeholder 0 last);
+        "V_last"  : (H,) final stick fractions (placeholder 0 last).
+                    Float32 fractions may round to 0 or 1;
+        "stick_logits_last" : (H-1,) final free stick log odds as carried
+                    between sweeps, without probability clipping;
         "H_star_last" : int, active factors at the final state;
         "seed"    : the seed actually used;
         "initialization_method" : selected initialization method;
@@ -362,10 +343,8 @@ def GS_CSP(
     Uniform weights and conditional scores complete the start. The first
     sweep updates all H columns and each variable's noise variance.
 
-    Numerical safety: all sampled systems are I + PSD by construction;
-    the stick is clamped to (eps, 1 - eps) inside shrinkage; every
-    chunk is audited for finiteness on the host and a non-finite
-    state raises FloatingPointError.
+    Every sweep checks B, sigma2 and stick logits on device. Each chunk also
+    checks the final eta and D. A failed check raises FloatingPointError.
 
     Memory note: the B chain costs S*p*H*4 bytes on the host -- use
     thinning for large p.
@@ -404,6 +383,12 @@ def GS_CSP(
         if not np.isfinite(val) or not val > 0:  # rejects NaN and +-inf
             raise ValueError(
                 f"{name} must be finite and > 0, got {name} = {val}")
+    # Subnormal shapes can flush to zero in the log-Gamma boost for
+    # unoccupied tail sticks. Reject them before entering the compiled scan.
+    f32 = np.finfo(np.float32)
+    if not float(f32.tiny) <= float(alpha) <= float(f32.max):
+        raise ValueError("alpha must be in the positive normal float32 range")
+    alpha = np.float32(alpha)
     if not isinstance(initialization, str) or initialization not in _INITIALIZATIONS:
         raise ValueError(
             f"initialization must be one of {_INITIALIZATIONS}, got {initialization!r}"
@@ -464,27 +449,27 @@ def GS_CSP(
         sigma2 = jnp.asarray(sigma2_seed, dtype=_F32)
         k_v, k_eta, k_sh = jax.random.split(key_init, 3)
         eta = eta_sample(k_eta, X, B, sigma2)
-        D, V, Z = shrinkage(
-            k_sh, B, _initial_stick(k_v, H, alpha),
-            alpha, a_theta, b_theta, theta_inf, constant,
+        prior_logits = _initial_stick_logits(k_v, H, alpha)
+        if not bool(jnp.isfinite(prior_logits).all()):
+            raise FloatingPointError("non-finite initial stick logits, check alpha")
+        D, stick_logits, Z = shrinkage(
+            k_sh, B, prior_logits,
+            alpha, a_theta, b_theta, theta_inf, constant, logit_sticks=True,
         )
-        state = _State(B, sigma2, eta, D[0], V, Z)
+        if not bool(jnp.isfinite(stick_logits).all()):
+            raise FloatingPointError("non-finite spectral stick logits, check alpha")
+        state = _State(B, sigma2, eta, D[0], stick_logits, Z)
 
     n_keep = (n_iter - burn_in) // thin
     args = (X, alpha, a_theta, b_theta, theta_inf, constant, a_sigma, b_sigma)
 
     # ---- ahead-of-time compilation (not timed) ------------------------------
-    # One compilation per DISTINCT chunk length per runner: lower() traces
-    # only shapes, so WHICH key slice is fed to it is irrelevant -- iterate
-    # the distinct lengths in sorted order and point each at the leading
-    # slice of its phase (compile() warms the jit cache for that length;
-    # the run loops below then hit it with their real slices).
-    burn_sizes = _chunk_sizes(burn_in, p, H)
-    keep_sizes = _chunk_sizes(n_iter - burn_in, p, H)
-    for c in sorted(set(burn_sizes)):
-        _run_burn.lower(state, keys[:c], *args).compile()
-    for c in sorted(set(keep_sizes)):
-        _run_keep.lower(state, keys[burn_in:burn_in + c], *args).compile()
+    plan = list(_chunk_plan(n_iter, burn_in, thin, p, H))
+    # The stride and chunk length determine the scan shapes. Burn-in and
+    # trailing sweeps use the same no-output runner for a given length.
+    for length, stride in dict.fromkeys((end - start, s) for start, end, s in plan):
+        _run_chunk.lower(state, keys[:length], *args, thin=stride).compile()
+    jax.block_until_ready((state, keys))
 
     # ---- run ------------------------------------------------------------------
     B_keep = np.empty((n_keep, p, H), dtype=np.float32)   # stored on host
@@ -495,34 +480,26 @@ def GS_CSP(
     report = max(1, n_iter // 10)
     last_report = 0
 
-    # burn-in: advance without collecting (audit the carried state per chunk)
-    start = 0
-    for c in burn_sizes:
-        state = _run_burn(state, keys[start:start + c], *args)
-        start += c
-        _audit_host((state.B, state.sigma2, state.eta, state.D, state.V), start)
-        if verbose and (start - last_report >= report or start == n_iter):
-            print(f"GS_CSP: sweep {start}/{n_iter}", flush=True)
-            last_report = start
-
-    # kept phase: collect every sweep per chunk, thin on the host
     kept = 0
-    for c in keep_sizes:
-        state, (Bc, s2c, hsc) = _run_keep(state, keys[start:start + c], *args)
-        Bc, s2c = np.asarray(Bc), np.asarray(s2c)
-        _audit_host((Bc, s2c, state.eta, state.D, state.V), start + c)
-        # global sweep indices (after burn-in) covered by this chunk
-        idx = np.arange(start - burn_in, start - burn_in + c)
-        sel = (idx + 1) % thin == 0                     # keep-every-thin
-        take = idx[sel]
-        B_keep[kept:kept + take.size] = Bc[sel]
-        s2_keep[kept:kept + take.size] = s2c[sel]
-        hs_keep[kept:kept + take.size] = np.asarray(hsc)[sel]
-        kept += take.size
-        start += c
-        if verbose and (start - last_report >= report or start == n_iter):
-            print(f"GS_CSP: sweep {start}/{n_iter}", flush=True)
-            last_report = start
+    for start, end, stride in plan:
+        state, valid, draws = _run_chunk(state, keys[start:end], *args, thin=stride)
+        valid, draws = jax.device_get((valid, draws))
+        if not valid:
+            raise FloatingPointError(
+                f"non-finite sampler state detected in the chunk ending "
+                f"at sweep {end}. Discard this chain and check the data "
+                "scale and hyperparameters."
+            )
+        if draws is not None:
+            Bc, s2c, hsc = draws
+            stop = kept + len(hsc)
+            B_keep[kept:stop] = Bc
+            s2_keep[kept:stop] = s2c
+            hs_keep[kept:stop] = hsc
+            kept = stop
+        if verbose and (end - last_report >= report or end == n_iter):
+            print(f"GS_CSP: sweep {end}/{n_iter}", flush=True)
+            last_report = end
 
     runtime = time.perf_counter() - t_start
     if kept != n_keep:
@@ -537,7 +514,8 @@ def GS_CSP(
         "H_star": hs_keep,
         "eta_last": np.asarray(state.eta),
         "D_last": np.broadcast_to(np.asarray(state.D), (p, H)),
-        "V_last": np.asarray(state.V),
+        "V_last": np.asarray(_stick_fractions(state.stick_logits)),
+        "stick_logits_last": np.asarray(state.stick_logits),
         "H_star_last": int(np.count_nonzero(np.asarray(state.Z) > np.arange(H))),
         "seed": seed,
         "initialization_method": initialization_info["method"],
