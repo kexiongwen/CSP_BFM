@@ -323,8 +323,12 @@ def GS_CSP(
                     start-specific diagnostics. PPCA reports ppca_q,
                     ppca_q_auto, numerical_rank, rank_tolerance, tail_columns,
                     noise_variance and initial_active_factors;
-        "runtime_sec" : wall-clock seconds of the scan loop (excludes
-                    the ahead-of-time JIT compilation).
+        "initialization_sec" : seconds to prepare sweep keys and the initial state;
+        "compile_sec" : seconds to prepare the distinct scan executables;
+        "sampling_sec" : synchronized execution time of all scan chunks, including
+                    burn-in and trailing sweeps, excluding host transfers;
+        "runtime_sec" : wall-clock seconds of the whole scan loop, including host
+                    transfers and checks, excluding initialization and compilation.
 
     The official start draws independent standard normal loadings and scores,
     sets noise and column variances to one, gives all H labels equal weight,
@@ -432,6 +436,7 @@ def GS_CSP(
     # host-side float64 t log-normalizer for the z-step (see shrinkage)
     constant = make_log_t_constant(p, a_theta, b_theta)
 
+    t_init = time.perf_counter()
     # Reserve a child for the spectral start outside the sweep stream.
     keys_all = jax.random.split(key, n_iter + 1)
     keys, key_init = keys_all[:n_iter], keys_all[n_iter]
@@ -460,16 +465,27 @@ def GS_CSP(
             raise FloatingPointError("non-finite spectral stick logits, check alpha")
         state = _State(B, sigma2, eta, D[0], stick_logits, Z)
 
+    jax.block_until_ready((state, keys))
+    initialization_sec = time.perf_counter() - t_init
+
     n_keep = (n_iter - burn_in) // thin
     args = (X, alpha, a_theta, b_theta, theta_inf, constant, a_sigma, b_sigma)
 
-    # ---- ahead-of-time compilation (not timed) ------------------------------
+    # ---- ahead-of-time compilation ------------------------------------------
     plan = list(_chunk_plan(n_iter, burn_in, thin, p, H))
     # The stride and chunk length determine the scan shapes. Burn-in and
     # trailing sweeps use the same no-output runner for a given length.
+    t_compile = time.perf_counter()
+    runners = {}
     for length, stride in dict.fromkeys((end - start, s) for start, end, s in plan):
-        _run_chunk.lower(state, keys[:length], *args, thin=stride).compile()
-    jax.block_until_ready((state, keys))
+        if jax.config.jax_disable_jit:
+            # AOT executables cannot run under jax.disable_jit().
+            runners[length, stride] = partial(_run_chunk, thin=stride)
+        else:
+            runners[length, stride] = _run_chunk.lower(
+                state, keys[:length], *args, thin=stride,
+            ).compile()
+    compile_sec = time.perf_counter() - t_compile
 
     # ---- run ------------------------------------------------------------------
     B_keep = np.empty((n_keep, p, H), dtype=np.float32)   # stored on host
@@ -481,8 +497,13 @@ def GS_CSP(
     last_report = 0
 
     kept = 0
+    sampling_sec = 0.0
     for start, end, stride in plan:
-        state, valid, draws = _run_chunk(state, keys[start:end], *args, thin=stride)
+        run = runners[end - start, stride]
+        chunk_keys = jax.block_until_ready(keys[start:end])
+        t_chunk = time.perf_counter()
+        state, valid, draws = jax.block_until_ready(run(state, chunk_keys, *args))
+        sampling_sec += time.perf_counter() - t_chunk
         valid, draws = jax.device_get((valid, draws))
         if not valid:
             raise FloatingPointError(
@@ -520,5 +541,8 @@ def GS_CSP(
         "seed": seed,
         "initialization_method": initialization_info["method"],
         "initialization_info": initialization_info,
+        "initialization_sec": initialization_sec,
+        "compile_sec": compile_sec,
+        "sampling_sec": sampling_sec,
         "runtime_sec": runtime,
     }

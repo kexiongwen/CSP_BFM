@@ -1,0 +1,4 @@
+# GPU benchmark on Linux. For CPU-only checks, install jax>=0.8.1 and numpy.
+jax[cuda12]>=0.8.1; sys_platform == "linux"
+jax>=0.8.1; sys_platform != "linux"
+numpy>=1.26

@@ -60,6 +60,7 @@ jupyter lab
 - [Demo 1](demos/demo1.ipynb) fits a model to overlapping groups of variables.
 - [Demo 2](demos/demo2.ipynb) fits a model with sparse loadings and different noise levels across variables.
 - [PBMC3k](PBMC/PBMC.ipynb) shows an application to single-cell gene expression data.
+- [Section 6.1 simulations](simulation_studies/README.md) compare the CUSP covariance estimates from PPCA and standard normal starts.
 
 Based on [Legramanti, Durante and Dunson (2020)](https://doi.org/10.1093/biomet/asaa008).
 Released under the [MIT License](LICENSE).

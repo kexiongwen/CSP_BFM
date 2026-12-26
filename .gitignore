@@ -10,3 +10,6 @@ dist/
 # PBMC analysis artifacts (large matrices, model draws, generated figures)
 PBMC/data/**
 PBMC/figures/**
+
+# Per-replication checkpoints and simulation summaries
+simulation_studies/results/
