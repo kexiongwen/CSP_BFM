@@ -13,3 +13,4 @@ PBMC/figures/**
 
 # Per-replication checkpoints and simulation summaries
 simulation_studies/results/
+simulation_studies/dis_star_results/

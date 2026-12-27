@@ -102,3 +102,56 @@ uses sweeps 10,010, 10,020, …, 20,000 after discarding 10,000 sweeps.
 Error and time use the sample SD across replications (0 for one run).
 Only covariance diagnostics are computed. The files do not contain raw
 chains, per-loading statistics or column-strength diagnostics.
+
+## Paired initialization discrepancy (Dis*)
+
+[run_dis_star.py](run_dis_star.py) reruns the two starts on each dataset
+to measure how much their covariance estimates differ. The historical
+checkpoints store recovery errors and ESS summaries. Computing Dis*
+requires both covariance matrices. On a new machine, copy the original
+results directories and pass their parent as `--history-dir PATH`. The default is
+`simulation_studies/results/`. The script leaves these files unchanged.
+
+From the repository root, validate the historical checkpoints and any
+saved progress without fitting or writing results.
+
+```bash
+python simulation_studies/run_dis_star.py --check-only
+```
+
+To run or resume both scenarios on a GPU, use the following command.
+
+```bash
+python simulation_studies/run_dis_star.py
+```
+
+Use `--scenario 1` or `--scenario 2` to select a scenario. `--max-reps N`
+limits each scenario to its first N pairs, including completed pairs.
+Both options still use the original 20,000 sweeps per chain. Prefer the
+original Tesla T4 and JAX version for reproducibility. `--allow-cpu`
+permits CPU runs. The existing `CUSP_MAX_REPS` and `CUSP_ALLOW_CPU`
+environment variables also apply.
+
+For each dataset the script fits PPCA first, then the standard normal
+start (`official`). It averages all 1,000 retained covariance draws in
+float64, skips ESS, and computes
+
+\[
+\operatorname{Dis}^* =
+\frac{\|\hat\Sigma_{\rm PPCA} - \hat\Sigma_{\rm norm}\|_F}{\|\Sigma^*\|_F}.
+\]
+
+Each scenario writes to its own `experiment1_cusp/` or `experiment2_cusp/`
+under `simulation_studies/dis_star_results/`. Set `--output-dir PATH`
+or `CUSP_DIS_STAR_DIR` to choose another persistent directory. Use one
+writer per scenario and keep the same environment when resuming.
+
+- `ppca_pending.npz` temporarily stores the first covariance estimate.
+  If the second fit is interrupted, resuming reuses the first estimate.
+- `checkpoint.json` stores each completed pair, including both recovery
+  errors and their historical comparisons. Differences exceeding
+  `1e-10 + 1e-8 * historical_RE` trigger a warning.
+- `summary.json` is produced after all 50 pairs. It reports
+  `dis_star_mean`, `dis_star_sd` (sample SD across pairs),
+  `re_mismatches` and `max_abs_re_diff`. Review any mismatches before
+  combining the new results with the original tables.

@@ -15,9 +15,17 @@ from ._checkpoints import resume, write_json
 _SCENARIOS = {1: experiment1, 2: experiment2}
 _STARTS = {"ppca": ("ppca", "PPCA"), "official": ("standard_normal", "Standard normal")}
 _RESULTS = Path(__file__).resolve().parent / "results"
+_PPCA_INIT_SEED = 2026
 
 
-def _settings(scenario, initialization, smoke):
+def _device_info():
+    device = jax.devices()[0]
+    return dict(platform=device.platform, device_kind=device.device_kind,
+                jax_version=jax.__version__, matmul_precision="highest")
+
+
+def _settings(scenario, initialization, smoke, *, device=None):
+    """Build the same study settings for a new run or a historical device."""
     design = _SCENARIOS[scenario]
     init_key, title = _STARTS[initialization]
     params = dict(
@@ -25,15 +33,13 @@ def _settings(scenario, initialization, smoke):
         a_sigma=1., b_sigma=0.3, initialization=initialization, ppca_q=None,
         n_iter=100 if smoke else 20_000, burn_in=20 if smoke else 10_000, thin=10,
     )
-    device = jax.devices()[0]
     config = dict(
         format_version=1, scenario=scenario, smoke=smoke,
         n=design.N, p=design.P, sampler_key="cusp", sampler_title="CUSP",
         init_key=init_key, init_title=title, init_method=initialization,
         hyperparameters=dict(**params, center=False, dtype="float32"),
         n_kept=(params["n_iter"] - params["burn_in"]) // params["thin"],
-        device=dict(platform=device.platform, device_kind=device.device_kind,
-                    jax_version=jax.__version__, matmul_precision="highest"),
+        device=_device_info() if device is None else device,
     )
     if scenario == 2:
         config["truth_seed"] = design.TRUTH_SEED
@@ -74,11 +80,15 @@ def _print_summary(label, summary):
           f"({summary['sampling_sec_sd']:.2f})", flush=True)
 
 
-def _replication(X, truth, params, index, seed, init_seed):
+def _sample(X, params, seed, init_seed):
     # GS_CSP accepts uncentered simulations directly. Do not call estimator
     # accessors that construct posterior summaries of individual loadings.
     with jax.default_matmul_precision("highest"), jax.enable_x64(False):
-        out = GS_CSP(X, **params, seed=seed, init_seed=init_seed, verbose=False)
+        return GS_CSP(X, **params, seed=seed, init_seed=init_seed, verbose=False)
+
+
+def _replication(X, truth, params, index, seed, init_seed):
+    out = _sample(X, params, seed, init_seed)
     metrics = ESS.summarize_replication(out["B"], out["sigma2"], truth)
     return dict(
         **metrics, sampling_sec=out["sampling_sec"], rep_index=index, seed=out["seed"],
@@ -103,7 +113,8 @@ def run(scenario, initialization, results_dir=None, max_reps=None, *, smoke=Fals
     seeds = design.load_seeds()
     # Native PPCA seeds the conditional draws with 2026. Only the official
     # standard-normal start uses the study's independent initialization list.
-    init_seeds = design.load_init_seeds() if initialization == "official" else [2026] * len(seeds)
+    init_seeds = (design.load_init_seeds() if initialization == "official"
+                  else [_PPCA_INIT_SEED] * len(seeds))
     label = f"experiment{scenario}_{config['init_key']}_cusp"
     if results_dir is None:
         results_dir = (_RESULTS / "smoke" if smoke else _RESULTS) / label

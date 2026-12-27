@@ -2,24 +2,32 @@
 
 import json
 import math
+from contextlib import contextmanager
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 from .ESS import ESS_SUMMARY_KEYS
 
 
+@contextmanager
+def atomic_output(path: Path):
+    """Publish a JSON checkpoint or a pending covariance only after a full write."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            yield stream
+        temp.replace(path)
+    finally:
+        temp.unlink(missing_ok=True)
+
+
 def write_json(path: Path, payload: dict):
     """Never replace a valid checkpoint with partial or non-standard JSON."""
     contents = json.dumps(payload, indent=2, allow_nan=False) + "\n"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        temp = Path(stream.name)
-        try:
-            stream.write(contents.encode("utf-8"))
-            stream.close()
-            temp.replace(path)
-        finally:
-            temp.unlink(missing_ok=True)
+    with atomic_output(path) as stream:
+        stream.write(contents.encode("utf-8"))
 
 
 def _valid_record(record, index, seed, init_seed, config):
