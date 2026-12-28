@@ -14,3 +14,8 @@ PBMC/figures/**
 # Per-replication checkpoints and simulation summaries
 simulation_studies/results/
 simulation_studies/dis_star_results/
+
+# Section 6.2 local GEO matrix and per-chain results
+/data/GSE3494/*.txt.gz
+/data/results/
+/data/CSP_BFM_section62.zip

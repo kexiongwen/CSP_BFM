@@ -1,4 +1,4 @@
-"""Section 6.1 covariance diagnostics for a single, ordered chain.
+"""Sections 6.1 and 6.2 covariance diagnostics for a single, ordered chain.
 
 Match the Geyer initial monotone sequence convention of SRSR_GS. All
 products, autocovariances and reductions here use float64. The sampler
@@ -77,23 +77,16 @@ def _summary(values):
     return dict(zip(ESS_SUMMARY_KEYS, map(float, stats), strict=True))
 
 
-def summarize_replication(B_samples, sigma2_samples, Sigma_true, *, block_size=None):
-    """Partition upper-triangle ESS by true support and score the full covariance.
-
-    Inputs have shapes (draws, p, H), (draws, p) and (p, p). The diagonal
-    contributes once to the ESS population and once to the Frobenius norm.
-    Off-diagonal entries contribute twice only to the Frobenius norm.
-    """
+def _draw_arrays(B_samples, sigma2_samples):
     B, sigma2 = np.asarray(B_samples), np.asarray(sigma2_samples)
-    truth = np.asarray(Sigma_true, dtype=np.float64)
     if B.ndim != 3 or min(B.shape) < 1 or sigma2.shape != B.shape[:2]:
         raise ValueError("expected B (draws, p, H) and sigma2 (draws, p)")
+    return B, sigma2
+
+
+def _upper_triangle(B, sigma2, block_size):
+    """Return row, column, posterior mean and ESS vectors in tile order."""
     n, p, _ = B.shape
-    if truth.shape != (p, p) or not np.isfinite(truth).all() or not np.allclose(truth, truth.T):
-        raise ValueError("Sigma_true must be a finite, symmetric p by p matrix")
-    norm = np.linalg.norm(truth, ord="fro")
-    if not norm > 0:
-        raise ValueError("relative error requires a nonzero Sigma_true")
     if block_size is None:
         # Bound a padded float64 FFT input tile to 64 MiB for the study.
         block_size = max(1, min(64, isqrt((1 << 23) // _fft_length(n))))
@@ -112,10 +105,50 @@ def summarize_replication(B_samples, sigma2_samples, Sigma_true, *, block_size=N
         means, ess = jax.device_get(_covariance_tiles(B, sigma2, np.minimum(tiles, p - 1)))
     rows, cols = np.broadcast_arrays(tiles[:, 0, :, None], tiles[:, 1, None, :])
     keep = (rows <= cols) & (cols < p)
-    r, c = rows[keep], cols[keep]
-    target, estimate, sizes = truth[r, c], means[keep], ess[keep]
+    estimate = means[keep]
     if not np.isfinite(estimate).all():
         raise FloatingPointError("non-finite posterior covariance")
+    return rows[keep], cols[keep], estimate, ess[keep]
+
+
+def summarize_chain(B_samples, sigma2_samples, *, block_size=None):
+    """Return the full posterior covariance mean and one ESS summary for §6.2.
+
+    Every upper-triangle entry, including each diagonal, must have a valid
+    ESS. A constant trace is an error here, so incomplete summaries cannot
+    be used for Table 5.
+    """
+    B, sigma2 = _draw_arrays(B_samples, sigma2_samples)
+    n, p, _ = B.shape
+    if n < 4 or not np.isfinite(sigma2).all() or np.any(sigma2 <= 0):
+        raise ValueError("expected at least four draws and positive finite noise variances")
+    r, c, estimate, sizes = _upper_triangle(B, sigma2, block_size)
+    valid = np.count_nonzero(np.isfinite(sizes) & (sizes > 0) & (sizes <= n))
+    expected = p * (p + 1) // 2
+    if sizes.size != expected or valid != expected:
+        raise FloatingPointError(f"Valid covariance ESS for {valid} of {expected} entries")
+    mean = np.empty((p, p), dtype=np.float64)
+    mean[r, c] = mean[c, r] = estimate
+    return mean, _summary(sizes)
+
+
+def summarize_replication(B_samples, sigma2_samples, Sigma_true, *, block_size=None):
+    """Partition upper-triangle ESS by true support and score the full covariance.
+
+    Inputs have shapes (draws, p, H), (draws, p) and (p, p). The diagonal
+    contributes once to the ESS population and once to the Frobenius norm.
+    Off-diagonal entries contribute twice only to the Frobenius norm.
+    """
+    B, sigma2 = _draw_arrays(B_samples, sigma2_samples)
+    p = B.shape[1]
+    truth = np.asarray(Sigma_true, dtype=np.float64)
+    if truth.shape != (p, p) or not np.isfinite(truth).all() or not np.allclose(truth, truth.T):
+        raise ValueError("Sigma_true must be a finite, symmetric p by p matrix")
+    norm = np.linalg.norm(truth, ord="fro")
+    if not norm > 0:
+        raise ValueError("relative error requires a nonzero Sigma_true")
+    r, c, estimate, sizes = _upper_triangle(B, sigma2, block_size)
+    target = truth[r, c]
     error_sq = np.square(estimate - target)
     error = np.sqrt(error_sq.sum() + error_sq[r != c].sum()) / norm
     return {
