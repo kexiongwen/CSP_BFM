@@ -1,4 +1,4 @@
-"""Section 6.2 CUSP on the 50 GSE3494 holdouts shared with SRSR_GS.
+"""Section 6.2 CUSP on the 50 TCGA-PANCAN holdouts shared with SRSR_GS.
 
 From the project root:
   python data/real_experiment.py --check-only  # verify data, no fits or writes
@@ -21,15 +21,23 @@ if __name__ == "__main__":
     sys.path.insert(0, str(ROOT))
 
 import CSP_JAX
-from data import _results as results
+from data import _results as results, preprocess
 from data.metrics import chain_metrics, discrepancy
-from data.preprocess import N_SPLITS, SOURCE, load_study
 from simulation_studies import ESS
 from simulation_studies._checkpoints import write_json
 
 
-FULL_DIR = DATA_DIR / "results" / "gse3494_centered_50splits_cusp"
-SMOKE_DIR = DATA_DIR / "results" / "gse3494_cusp_smoke"
+FULL_DIR = DATA_DIR / "results" / "tcga_pancan_centered_50splits_cusp_v1"
+SMOKE_DIR = DATA_DIR / "results" / "tcga_pancan_cusp_smoke_v1"
+BASE_SEED = 2026
+
+
+def _seeds(index):
+    """Use SRSR_GS stream numbers and the absolute one-based split index."""
+    return {
+        key: int(np.random.SeedSequence([BASE_SEED, index, stream]).generate_state(1)[0])
+        for stream, key in enumerate(("ppca", "standard_normal", "init_seed"))
+    }
 
 
 def _code_hash():
@@ -49,15 +57,19 @@ def _code_hash():
 
 
 def _settings(fingerprint, smoke):
-    model = dict(H=50, alpha=5., a_theta=2., b_theta=2., theta_inf=.002,
-                 a_sigma=1., b_sigma=.3, ppca_q=None, n_iter=200 if smoke else 40_000,
-                 burn_in=40 if smoke else 20_000, thin=20)
-    return dict(version="gse3494-cusp-v1", smoke=smoke, preprocessing="center_only",
-                n_splits=1 if smoke else N_SPLITS, input_sha256=fingerprint,
-                source_sha256=_code_hash(), n_train=200, n_test=51, p=1000,
+    model = dict(H=50, alpha=5., a_theta=2., b_theta=2., theta_inf=.00199,
+                 a_sigma=1., b_sigma=.3, ppca_q=None, n_iter=200 if smoke else 20_000,
+                 burn_in=100 if smoke else 10_000, thin=10)
+    return dict(version="tcga-pancan-cusp-v1", smoke=smoke, accession=preprocess.ACCESSION,
+                preprocessing=preprocess.PREPROCESSING, expression_scale=preprocess.EXPRESSION_SCALE,
+                n_splits=1 if smoke else preprocess.N_SPLITS, input_sha256=fingerprint,
+                splits_sha256=preprocess.SPLITS_SHA256, source_sha256=_code_hash(),
+                n_train=preprocess.N_TRAIN, n_test=preprocess.N_SAMPLES - preprocess.N_TRAIN,
+                p=preprocess.N_SELECTED, discrepancy="frobenius_distance / sqrt(p)",
                 model=model, dtype="float32", center=False, inits=results.STARTS,
                 ppca_q_rule="min(H - 1, r - 1)", ppca_init_seed=2026,
-                seed_rule="SRSR_GS split seeds for sweeps and standard_normal init",
+                base_seed=BASE_SEED, split_seed=preprocess.DEFAULT_SEED,
+                seed_rule="SeedSequence([base_seed, split, 0/1/2]) for ppca/standard_normal/init_seed",
                 n_keep=(model["n_iter"] - model["burn_in"]) // model["thin"])
 
 
@@ -156,10 +168,10 @@ def _run_pair(folder, config, split):
     return pair
 
 
-def run(*, source=SOURCE, results_dir=None, smoke=False, max_splits=None, check_only=False,
+def run(*, source=preprocess.SOURCE, results_dir=None, smoke=False, max_splits=None, check_only=False,
         allow_cpu=False):
     """Verify all inputs, resume complete chains, then summarize only a complete study."""
-    n = 1 if smoke else N_SPLITS
+    n = 1 if smoke else preprocess.N_SPLITS
     limit = n if max_splits is None else max_splits
     if type(limit) is not int or not 1 <= limit <= n:
         raise ValueError(f"--max-splits must be between 1 and {n}")
@@ -167,17 +179,15 @@ def run(*, source=SOURCE, results_dir=None, smoke=False, max_splits=None, check_
     if (smoke and folder == FULL_DIR.resolve()) or (not smoke and folder == SMOKE_DIR.resolve()):
         raise ValueError("Use separate directories for smoke and full results")
 
-    fingerprint, all_splits = load_study(source)
-    if [s["split"] for s in all_splits] != list(range(1, N_SPLITS + 1)):
-        raise ValueError("Expected all SRSR_GS splits in order")
-    print(f"Verified all {N_SPLITS} train/test pairs against SRSR_GS (center_only)", flush=True)
-    splits = all_splits[:n]
+    fingerprint, records, expression = preprocess.load_study(source)
+    print(f"Verified all {len(records)} train/test pairs against SRSR_GS (center_only)", flush=True)
+    splits = [dict(s, seeds=_seeds(s["split"])) for s in records[:n]]
     config = _settings(fingerprint, smoke)
     pairs, pending, previous = _resume(folder, config, splits)
     completed = 2 * len(pairs) + len(pending)
     print(f"{folder}: {completed}/{2*n} chains saved", flush=True)
     if check_only:
-        return dict(verified_splits=N_SPLITS, completed_chains=completed)
+        return dict(verified_splits=len(records), completed_chains=completed)
 
     todo = [s for s in splits[:limit] if s["split"] not in pairs]
     if todo:
@@ -196,8 +206,9 @@ def run(*, source=SOURCE, results_dir=None, smoke=False, max_splits=None, check_
     # A crash after committing the pair may leave an obsolete temporary covariance.
     for i in pairs:
         _paths(folder, i)[1].unlink(missing_ok=True)
-    for split in todo:
-        i = split["split"]
+    for record in todo:
+        i = record["split"]
+        split = preprocess.reconstruct_split(expression, record)
         pairs[i] = _run_pair(folder, config, split)
         pending.discard(i)
         print(f"Saved {2 * len(pairs) + len(pending)}/{2*n} chains", flush=True)
@@ -214,12 +225,12 @@ def run(*, source=SOURCE, results_dir=None, smoke=False, max_splits=None, check_
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--source", type=Path, default=os.getenv("CUSP_REAL_SOURCE") or SOURCE,
-                        help="GSE3494 GPL96 Series Matrix (.txt.gz)")
+    parser.add_argument("--source", type=Path, default=os.getenv("CUSP_REAL_SOURCE") or preprocess.SOURCE,
+                        help="TCGA-PANCAN HiSeq archive (.tar.gz)")
     parser.add_argument("--results-dir", type=Path, default=os.getenv("CUSP_REAL_RESULTS_DIR") or None,
                         help="Persistent output directory for this run")
     parser.add_argument("--check-only", action="store_true", help="Validate without sampling or writing")
-    parser.add_argument("--smoke", action="store_true", help="First split only, 200 sweeps and 8 retained draws")
+    parser.add_argument("--smoke", action="store_true", help="First split only, 200 sweeps and 10 retained draws")
     parser.add_argument("--max-splits", type=int, help="Limit to the first N splits, including saved pairs")
     parser.add_argument("--allow-cpu", action="store_true", default=os.getenv("CUSP_ALLOW_CPU") == "1",
                         help="Allow full-length CPU chains")

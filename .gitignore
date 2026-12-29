@@ -15,7 +15,8 @@ PBMC/figures/**
 simulation_studies/results/
 simulation_studies/dis_star_results/
 
-# Section 6.2 local GEO matrix and per-chain results
-/data/GSE3494/*.txt.gz
+# Section 6.2 local TCGA-PANCAN input and generated results
+/data/TCGA-PANCAN/*.tar.gz
+/data/TCGA-PANCAN/*.npz
 /data/results/
 /data/CSP_BFM_section62.zip

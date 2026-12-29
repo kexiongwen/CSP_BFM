@@ -1,8 +1,11 @@
 """Independent checks of Section 6.2 metrics using fixed draws only."""
 
+import json
+
 import numpy as np
 import pytest
 
+from data import _results as results
 from data.metrics import chain_metrics, discrepancy
 from simulation_studies import ESS
 from simulation_studies.run_dis_star import _covariance_mean
@@ -74,14 +77,55 @@ def test_invalid_trace_cannot_silently_drop_an_entry():
         chain_metrics(B, sigma2, np.nan, test)
 
 
-def test_discrepancy_counts_both_off_diagonal_entries():
-    a = np.diag([3., 2.])
-    b = np.array([[3., 1.], [1., 2.]])
-    target = 2 * np.sqrt(2) / (np.sqrt(13) + np.sqrt(15))
+def test_discrepancy_counts_both_off_diagonal_entries_and_scales_linearly():
+    a = np.diag([3., 2., 4.])
+    b = np.array([[7., 3., 0.], [3., 2., 0.], [0., 0., 4.]])
+    target = np.sqrt((4**2 + 2 * 3**2) / 3)
+    assert target > 2
     assert discrepancy(a, b) == pytest.approx(target)
-    assert discrepancy(5*b, 5*a) == pytest.approx(target)
+    assert discrepancy(b, a) == pytest.approx(target)
+    assert discrepancy(5*a, 5*b) == pytest.approx(5 * target)
     assert discrepancy(a, a) == 0
+
+
+def test_discrepancy_rejects_invalid_estimates():
+    a = np.eye(2)
     with pytest.raises(ValueError):
         discrepancy(a, np.eye(3))
     with pytest.raises(ValueError):
+        discrepancy(a[0], a[0])
+    with pytest.raises(ValueError):
+        discrepancy(a[:1], a[:1])
+    with pytest.raises(ValueError):
+        discrepancy(a[:0, :0], a[:0, :0])
+    with pytest.raises(ValueError):
         discrepancy(a, a * np.nan)
+    with pytest.raises(ValueError):
+        discrepancy(np.full_like(a, np.inf), a)
+    with np.errstate(over="ignore"), pytest.raises(FloatingPointError):
+        discrepancy(np.full_like(a, np.finfo(float).max), a)
+
+
+def test_pair_checkpoint_preserves_large_dis_and_rejects_invalid_updates(tmp_path):
+    path = tmp_path / "cusp.json"
+    key = dict(split=1)
+    ess = dict.fromkeys(results.ESS_SUMMARY_KEYS, 4.)
+    ess["sd"] = 0.
+    metrics = dict(covariance_ess=ess, heldout_covariance_loss=-1., sampling_sec=0.)
+    dis = discrepancy(5 * np.eye(4), np.eye(4))
+    pair = results.save_pair(path, key, metrics, metrics, dis, n_keep=8)
+    assert pair["covariance_discrepancy"] == 4.
+    saved = path.read_bytes()
+    for invalid in (-1., np.nan, np.inf, False, "3"):
+        with pytest.raises(ValueError, match="checkpoint"):
+            results.save_pair(path, key, metrics, metrics, invalid, n_keep=8)
+    with pytest.raises(ValueError, match="sampling time"):
+        results.save_pair(path, key, metrics, dict(metrics, sampling_sec=-1.), dis, n_keep=8)
+    assert path.read_bytes() == saved
+    assert results.load_pair(path, key, n_keep=8) == pair
+
+    # A matching checksum does not make a negative discrepancy valid.
+    pair["covariance_discrepancy"] = -1.
+    path.write_text(json.dumps(dict(pair, checksum=results.digest(pair))))
+    with pytest.raises(ValueError, match="checkpoint"):
+        results.load_pair(path, key, n_keep=8)

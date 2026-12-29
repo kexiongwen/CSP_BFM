@@ -1,4 +1,4 @@
-"""GSE3494 covariance diagnostics for Tables 5 and 6 of Section 6.2."""
+"""TCGA-PANCAN covariance diagnostics for Tables 5 and 6 of Section 6.2."""
 
 import numpy as np
 
@@ -34,12 +34,14 @@ def chain_metrics(B, sigma2, sampling_sec, X_test):
 
 
 def discrepancy(left, right):
-    """Symmetric relative Frobenius discrepancy between the two estimates."""
+    """Return Dis = ||left - right||_F / sqrt(p) on the full covariance matrices."""
     a = np.asarray(left, dtype=np.float64)
     b = np.asarray(right, dtype=np.float64)
     if a.ndim != 2 or a.shape[0] != a.shape[1] or not a.size or b.shape != a.shape:
         raise ValueError("Expected two square covariance matrices of the same size")
     if not np.isfinite(a).all() or not np.isfinite(b).all():
         raise ValueError("Covariance estimates must be finite")
-    scale = (np.linalg.norm(a, "fro") + np.linalg.norm(b, "fro")) / 2
-    return float(np.linalg.norm(a - b, "fro") / scale) if scale else 0.0
+    dis = float(np.linalg.norm(a - b, "fro") / np.sqrt(a.shape[0]))
+    if not np.isfinite(dis):
+        raise FloatingPointError("Non-finite covariance discrepancy")
+    return dis

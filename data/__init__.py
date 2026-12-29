@@ -1,1 +1,1 @@
-"""Section 6.2 GSE3494 experiments with native CUSP initializations."""
+"""Section 6.2 TCGA-PANCAN experiments with native CUSP initializations."""

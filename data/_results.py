@@ -80,24 +80,31 @@ def load_ppca(path, key, p, n_keep):
     return meta["ppca"], sigma
 
 
-def load_pair(path, key, n_keep):
-    pair = read_json(path)
-    checksum = pair.pop("checksum", None)
+def _validate_pair(pair, key, n_keep, path):
+    """Check both chain summaries and the unbounded, nonnegative Dis."""
     chains = pair.get("chains")
     dis = pair.get("covariance_discrepancy")
     if (pair.keys() != {"identity", "chains", "covariance_discrepancy"}
             or pair.get("identity") != key or not isinstance(chains, dict)
-            or chains.keys() != STARTS.keys() or not _number(dis) or not 0 <= dis <= 2
-            or digest(pair) != checksum):
+            or chains.keys() != STARTS.keys() or not _number(dis) or dis < 0):
         raise ValueError(f"Invalid CUSP checkpoint {path}")
     for metrics in chains.values():
         validate_metrics(metrics, n_keep)
+
+
+def load_pair(path, key, n_keep):
+    pair = read_json(path)
+    checksum = pair.pop("checksum", None)
+    _validate_pair(pair, key, n_keep, path)
+    if digest(pair) != checksum:
+        raise ValueError(f"Invalid CUSP checkpoint {path}")
     return pair
 
 
 def save_pair(path, key, ppca, normal, dis, n_keep):
     pair = dict(identity=key, chains=dict(ppca=ppca, standard_normal=normal),
                 covariance_discrepancy=dis)
+    _validate_pair(pair, key, n_keep, path)
     write_json(path, dict(pair, checksum=digest(pair)))
     return load_pair(path, key, n_keep)
 

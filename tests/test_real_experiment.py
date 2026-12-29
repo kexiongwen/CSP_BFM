@@ -15,27 +15,42 @@ from data.preprocess import SOURCE
 def test_formal_design_and_smoke_are_separate():
     full = study._settings("input", False)
     assert full["n_splits"] == 50 and full["n_keep"] == 1000
-    assert full["p"] == 1000 and (full["n_train"], full["n_test"]) == (200, 51)
+    assert full["accession"] == "TCGA-PANCAN"
+    assert full["version"] == "tcga-pancan-cusp-v1"
+    assert full["p"] == 2000 and (full["n_train"], full["n_test"]) == (400, 401)
+    assert full["p"] * (full["p"] + 1) // 2 == 2_001_000
     assert full["center"] is False and full["preprocessing"] == "center_only"
-    assert full["model"] == dict(H=50, alpha=5., a_theta=2., b_theta=2., theta_inf=.002,
-                                 a_sigma=1., b_sigma=.3, ppca_q=None, n_iter=40_000,
-                                 burn_in=20_000, thin=20)
+    assert full["model"] == dict(H=50, alpha=5., a_theta=2., b_theta=2., theta_inf=.00199,
+                                 a_sigma=1., b_sigma=.3, ppca_q=None, n_iter=20_000,
+                                 burn_in=10_000, thin=10)
     smoke = study._settings("input", True)
-    assert smoke["n_keep"] == 8 and smoke["n_splits"] == 1
-    assert smoke["model"]["n_iter"] == 200
+    assert smoke["n_keep"] == 10 and smoke["n_splits"] == 1
+    assert smoke["model"] == dict(full["model"], n_iter=200, burn_in=100)
     assert study.SMOKE_DIR != study.FULL_DIR
     with pytest.raises(ValueError, match="separate"):
         study.run(smoke=True, results_dir=study.FULL_DIR)
 
 
+def test_absolute_seed_streams_match_srsr_gs():
+    assert study._seeds(1) == dict(ppca=2351327623, standard_normal=3441769875,
+                                   init_seed=4004802994)
+    assert study._seeds(50) == dict(ppca=2572727591, standard_normal=920215132,
+                                    init_seed=1991810058)
+
+
 @pytest.fixture
 def batch(monkeypatch, tmp_path):
-    # Keep the 50 real seed triples but replace all expression matrices and
-    # the expensive sampler and diagnostics with deterministic small fixtures.
+    # The reference contains row/column orders and fingerprints, not chain seeds.
     splits = json.loads(SOURCE.with_name("splits.json").read_text())["splits"]
-    for s in splits:
-        s.update(X_train=np.full((5, 3), s["split"]), X_test=np.full((2, 3), -s["split"]))
-    monkeypatch.setattr(study, "load_study", lambda path: ("verified", splits))
+    matrices = {}
+
+    def reconstruct(X, record):
+        i = record["split"]
+        matrices[i] = dict(X_train=np.full((5, 3), i), X_test=np.full((2, 3), -i))
+        return dict(record, **matrices[i])
+
+    monkeypatch.setattr(study.preprocess, "load_study", lambda path: ("verified", splits, None))
+    monkeypatch.setattr(study.preprocess, "reconstruct_split", reconstruct)
     settings = study._settings
 
     def small(*args):
@@ -47,12 +62,13 @@ def batch(monkeypatch, tmp_path):
     monkeypatch.setattr(study.CSP_JAX, "GS_CSP", sampler)
 
     def draw(X, **kwargs):
-        i = X[0, 0]
-        assert X is splits[i-1]["X_train"]
+        i = int(X[0, 0])
+        assert X is matrices[i]["X_train"]
         assert jax.config.jax_default_matmul_precision == "highest"
         assert not jax.config.jax_enable_x64
         method = kwargs["initialization"]
-        seeds = splits[i-1]["seeds"]
+        seeds = {key: int(np.random.SeedSequence([2026, i, j]).generate_state(1)[0])
+                 for j, key in enumerate(("ppca", "standard_normal", "init_seed"))}
         ppca = method == "ppca"
         assert method in ("official", "ppca") and kwargs["ppca_q"] is None
         assert kwargs["init_seed"] == (2026 if ppca else seeds["init_seed"])
@@ -68,7 +84,7 @@ def batch(monkeypatch, tmp_path):
 
     def metrics(B, sigma2, seconds, X_test):
         i = int(B[0, 0, 0])
-        assert X_test is splits[i-1]["X_test"]
+        assert X_test is matrices[i]["X_test"]
         assert np.all(sigma2 == 1)
         v = seconds if len(B) == 1000 else 1.
         ess = dict.fromkeys(results.ESS_SUMMARY_KEYS, v)
@@ -111,8 +127,11 @@ def test_all_pairs_and_table_cells_after_interruption(batch, monkeypatch):
     assert output == json.loads(summary.read_text())
     assert output["n_splits"] == 50 and not output["smoke"]
     table = output["table6_summary"]
-    assert table["covariance_discrepancy"]["cusp"]["mean"] == pytest.approx(2/3)
-    assert table["covariance_discrepancy"]["cusp"]["sd"] == pytest.approx(0)
+    # A = i I and B = 2i I give Dis = i, covering values above the old cap.
+    assert table["covariance_discrepancy"]["cusp"]["mean"] == pytest.approx(25.5)
+    assert table["covariance_discrepancy"]["cusp"]["sd"] == pytest.approx(
+        np.arange(1, 51).std(ddof=1)
+    )
     for k, row in enumerate(output["table5_covariance_ess"], start=1):
         init = ("ppca", "standard_normal")[k-1]
         assert row["sampler_key"] == "cusp" and row["init_key"] == init
@@ -128,6 +147,30 @@ def test_all_pairs_and_table_cells_after_interruption(batch, monkeypatch):
     monkeypatch.setattr(study, "_environment", Mock(side_effect=AssertionError))
     assert study.run(results_dir=folder, max_splits=2) == output
     assert sampler.call_count == 33 and json.loads(summary.read_text()) == output
+
+
+def test_legacy_manifest_rejected_before_fitting_or_writing(batch):
+    folder, sampler = batch
+    folder.mkdir()
+    manifest = folder / "manifest.json"
+    legacy = dict(study._settings("verified", False), version="gse3494-cusp-v1",
+                  environment=study._environment())
+    manifest.write_text(json.dumps(legacy))
+    with pytest.raises(ValueError, match="Incompatible"):
+        study.run(results_dir=folder)
+    assert not sampler.called and json.loads(manifest.read_text()) == legacy
+
+
+def test_only_requested_unfinished_splits_are_materialized(batch, monkeypatch):
+    folder, sampler = batch
+    rebuild = Mock(wraps=study.preprocess.reconstruct_split)
+    monkeypatch.setattr(study.preprocess, "reconstruct_split", rebuild)
+    assert study.run(check_only=True, results_dir=folder)["verified_splits"] == 50
+    assert not rebuild.called
+    study.run(max_splits=1, results_dir=folder)
+    study.run(max_splits=3, results_dir=folder)
+    assert [call.args[1]["split"] for call in rebuild.call_args_list] == [1, 2, 3]
+    assert sampler.call_count == 6
 
 
 def test_incompatible_or_out_of_prefix_results_stop_before_fit(batch, monkeypatch):
