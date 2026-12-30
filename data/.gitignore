@@ -1,0 +1,5 @@
+/results/
+/GSE36382/*
+!/GSE36382/probes.tsv
+*.npz
+*.txt.gz
