@@ -26,10 +26,10 @@ from data.metrics import chain_metrics, discrepancy, sample_covariance_loss
 NAME = sampler.NAME
 BASE_SEED = 2026
 RESULTS = DATA_DIR / "results"
-FULL_DIR = RESULTS / f"ship_1162_fixed_test_50splits_{NAME}_v2"
-SMOKE_DIR = RESULTS / f"ship_1162_fixed_test_smoke_{NAME}_v2"
-SINGLE_DIR = RESULTS / f"ship_1162_fixed_test_single_{NAME}_v2"
-DEV_DIR = RESULTS / f"ship_1162_development_{NAME}_v2"
+FULL_DIR = RESULTS / f"ship_1162_fixed_test_50splits_{NAME}_v3"
+SMOKE_DIR = RESULTS / f"ship_1162_fixed_test_smoke_{NAME}_v3"
+SINGLE_DIR = RESULTS / f"ship_1162_fixed_test_single_{NAME}_v3"
+DEV_DIR = RESULTS / f"ship_1162_development_{NAME}_v3"
 
 
 def _seeds(index):
@@ -116,7 +116,7 @@ def _settings(fingerprint, records, pool, manifest, smoke):
     model = dict(sampler.MODEL, n_iter=200 if smoke else 20_000,
                  burn_in=100 if smoke else 10_000, thin=10)
     return dict(
-        version=f"ship-1162-fixed-test-{NAME}-v2", sampler=NAME, smoke=smoke,
+        version=f"ship-1162-fixed-test-{NAME}-v3", sampler=NAME, smoke=smoke,
         mode="single" if manifest is None else "repeated", pool=pool,
         accession=preprocess.ACCESSION, preprocessing=preprocess.PREPROCESSING,
         expression_scale=preprocess.EXPRESSION_SCALE, pool_seed=preprocess.POOL_SEED,
@@ -125,7 +125,7 @@ def _settings(fingerprint, records, pool, manifest, smoke):
         n_train_pool=preprocess.N_TRAIN_POOL, n_train=preprocess.N_TRAIN, n_test=n_test,
         n_unused=0 if pilot else preprocess.N_TRAIN_POOL - preprocess.N_TRAIN,
         test_divisor=n_test - 1, train_divisor=preprocess.N_TRAIN - 1, p=preprocess.N_PROBES,
-        discrepancy="frobenius / p", loss="(frobenius_squared - 2 * trace) / p^2",
+        discrepancy="frobenius / sqrt(p)", loss="||A - S_test||_F^2 / p",
         baseline="training sample covariance", model=model, dtype="float32",
         diagnostic_dtype="float64", preprocessing_dtype="float64", center=False,
         inits=sampler.STARTS, ppca_q_rule=sampler.PPCA_RULE, ppca_init_seed=sampler.PPCA_INIT_SEED,

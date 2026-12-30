@@ -114,12 +114,22 @@ def test_panel_offset_and_pool_validation(tiny, tmp_path):
 def test_dis_and_loss():
     rng = np.random.default_rng(111)
     X, Y = rng.normal(size=(12, 7)), rng.normal(size=(9, 7))+8
-    A, B = np.cov(X.T), np.cov(Y.T)
-    expected = np.mean((A-B)**2) - np.mean(B**2)
-    assert metrics.discrepancy(A, B) == pytest.approx(np.sqrt(np.mean((A-B)**2)))
+    Z = Y - Y.mean(axis=0)
+    A, B = np.cov(X.T), Z.T @ Z / (len(Y) - 1)
+    expected = np.sum((A - B)**2) / X.shape[1]
+    assert metrics.discrepancy(A, B) == pytest.approx(np.sqrt(expected))
     assert metrics.compute_heldout_covariance_loss(Y, A) == pytest.approx(expected)
     assert metrics.sample_covariance_loss(X, Y) == pytest.approx(expected)
     assert metrics.sample_covariance_loss(X, Y+100) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("p", [1, 2, 7])
+def test_identity_difference_has_unit_dis_and_loss(p):
+    test = np.full((3, p), 8.)
+    zero = np.zeros((p, p))
+    assert metrics.compute_heldout_covariance_loss(test, zero) == 0.
+    assert metrics.compute_heldout_covariance_loss(test, np.eye(p)) == 1.
+    assert metrics.discrepancy(np.eye(p), zero) == pytest.approx(1.)
 
 
 def test_development_archive(tiny, tmp_path):
@@ -151,6 +161,18 @@ def test_read_only_and_manifest(tiny, tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="Incompatible split manifest"):
         re.run(source=source, split_manifest=path, results_dir=root, max_splits=1, check_only=True)
     assert not root.exists()
+
+
+def test_reject_previous_metric_definitions(tiny, tmp_path):
+    source, _ = tiny
+    root = tmp_path / "old"
+    fingerprint, records, pool, _, manifest = re._inputs(source, None, None, None)
+    config = re._settings(fingerprint, records, pool, manifest, smoke=False)
+    config.update(version=f"ship-1162-fixed-test-{re.NAME}-v2", environment={},
+                  discrepancy="frobenius / p", loss="(frobenius_squared - 2 * trace) / p^2")
+    re.results.write_json(root / "manifest.json", config)
+    with pytest.raises(ValueError, match="Incompatible.*manifest.json"):
+        re.run(source=source, results_dir=root, check_only=True)
 
 
 def test_paired_resume_and_baseline(tiny, tmp_path, monkeypatch):
@@ -194,16 +216,20 @@ def test_paired_resume_and_baseline(tiny, tmp_path, monkeypatch):
     assert cfg["train_divisor"] == 5 and cfg["test_divisor"] == 11
     assert summary["table5_covariance_ess"][0]["constant_fraction"]["mean"] == pytest.approx(.1)
     t = summary["table6_summary"]
-    assert t["covariance_discrepancy"][re.NAME]["mean"] == pytest.approx(.5)
-    baseline, diffs = [], []
+    assert t["covariance_discrepancy"][re.NAME]["mean"] == pytest.approx(1.)
+    baseline, S = [], np.cov(raw[0][prep.N_TRAIN_POOL:].T)
     for i in range(3):
         data = prep.preprocess(*raw, seed=2025+i)
-        A, S = [np.cov(data[k].T) for k in ("X_train", "X_test")]
-        baseline.append(np.mean((A-S)**2)-np.mean(S**2))
-        diffs.append(np.mean((np.eye(4)-S)**2)-np.mean((A-S)**2))
+        A = np.cov(data["X_train"].T)
+        baseline.append(np.sum((A - S)**2) / 4)
     assert t["sample_covariance_loss"] == pytest.approx(dict(mean=np.mean(baseline), sd=np.std(baseline, ddof=1)))
-    assert t["loss_minus_sample_covariance"][re.NAME]["ppca"] == pytest.approx(
-        dict(mean=np.mean(diffs), sd=np.std(diffs, ddof=1)))
+    # The test covariance and each synthetic estimate are fixed across splits.
+    for start, scale in (("ppca", 1.), ("standard_normal", 2.)):
+        loss = np.sum((scale * np.eye(4) - S)**2) / 4
+        assert t["heldout_covariance_loss"][re.NAME][start]["mean"] == pytest.approx(loss)
+        diffs = loss - np.asarray(baseline)
+        assert t["loss_minus_sample_covariance"][re.NAME][start] == pytest.approx(
+            dict(mean=np.mean(diffs), sd=np.std(diffs, ddof=1)))
     saved = root / "splits.json"
     manifest = json.loads(saved.read_text())
     manifest["splits"][-1]["X_test_sha256"] = "corrupted"
@@ -225,7 +251,7 @@ def test_drawwise_covariance_and_ess():
     assert A.dtype == np.float64
     np.testing.assert_allclose(A, draws.mean(0), atol=2e-14)
     assert vals["constant_covariance_traces"] == 66
-    assert vals["heldout_covariance_loss"] == pytest.approx(np.mean((A-S)**2)-np.mean(S**2))
+    assert vals["heldout_covariance_loss"] == pytest.approx(np.sum((A - S)**2) / A.shape[0])
     expected = []
     i, j = np.triu_indices(67)
     for v in draws[:, i, j].T:
@@ -245,6 +271,9 @@ def test_synthetic_driver_settings():
     assert re.BASE_SEED == 2026
     cfg = re._settings("mock", [dict(test_indices=range(591), split_seed=2025)], "fixed_test", {}, False)
     assert (cfg["train_divisor"], cfg["test_divisor"], cfg["n_unused"]) == (119, 590, 280)
+    assert cfg["version"] == f"ship-1162-fixed-test-{s.NAME}-v3"
+    assert cfg["discrepancy"] == "frobenius / sqrt(p)"
+    assert cfg["loss"] == "||A - S_test||_F^2 / p"
     assert cfg["ppca_q_rule"] == s.PPCA_RULE
     assert s.STARTS["standard_normal"] == "official" and s.PPCA_INIT_SEED == 2026
     assert s.MODEL == dict(H=50, alpha=5., a_theta=2., b_theta=2., theta_inf=.002,

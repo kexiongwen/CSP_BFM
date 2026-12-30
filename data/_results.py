@@ -82,7 +82,7 @@ def validate_metrics(metrics, n_keep):
             or not all(_number(x) for x in ess.values())
             or not 0 < ess["min"] <= ess["q25"] <= ess["median"] <= ess["q75"] <= ess["max"] <= n_keep
             or not 0 < ess["mean"] <= n_keep or ess["sd"] < 0
-            or not _number(metrics["heldout_covariance_loss"])
+            or not _number(metrics["heldout_covariance_loss"]) or metrics["heldout_covariance_loss"] < 0
             or not _number(metrics["sampling_sec"]) or metrics["sampling_sec"] < 0):
         raise ValueError("Invalid covariance ESS, loss or sampling time")
 
@@ -120,7 +120,7 @@ def _validate_pair(pair, key, n_keep, path):
     chains = pair.get("chains")
     dis = pair.get("covariance_discrepancy")
     if (pair.keys() != {"identity", "chains", "covariance_discrepancy", "sample_covariance_loss"}
-            or not _number(pair.get("sample_covariance_loss"))
+            or not _number(pair.get("sample_covariance_loss")) or pair["sample_covariance_loss"] < 0
             or pair.get("identity") != key or not isinstance(chains, dict)
             or chains.keys() != STARTS.keys() or not _number(dis) or dis < 0):
         raise ValueError(f"Invalid {NAME} checkpoint {path}")

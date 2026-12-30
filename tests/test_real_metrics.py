@@ -9,7 +9,7 @@ from data import _results as results, metrics
 def test_dis_counts_both_off_diagonals_and_rejects_bad_matrices():
     a = np.array([[4., 3., 0.], [3., 0., 0.], [0., 0., 0.]])
     b = np.zeros_like(a)
-    expected = np.sqrt(4**2 + 2 * 3**2) / 3
+    expected = np.sqrt((4**2 + 2 * 3**2) / 3)
     assert metrics.discrepancy(a, b) == pytest.approx(expected)
     assert metrics.discrepancy(b, a) == pytest.approx(expected)
     assert metrics.discrepancy(5*a, b) == pytest.approx(5 * expected)
@@ -21,7 +21,8 @@ def test_dis_counts_both_off_diagonals_and_rejects_bad_matrices():
 
 def test_loss_and_baseline_edge_cases():
     X = np.array([[1.], [3.]])
-    assert metrics.sample_covariance_loss(X, X) == pytest.approx(-4.)
+    assert metrics.sample_covariance_loss(X, X) == 0.
+    assert metrics.compute_heldout_covariance_loss(X, np.zeros((1, 1))) == 4.
     with pytest.raises(ValueError, match="training"):
         metrics.sample_covariance_loss(X[:1], X)
     for bad in [X[:1], X[:, :0], X[:, 0], X * np.nan, np.ones((3, 2))]:
@@ -56,11 +57,13 @@ def test_pair_rejects_invalid_values_even_with_matching_checksum(tmp_path):
     stats = dict.fromkeys(metrics.ESS_SUMMARY_KEYS, 1.)
     stats["sd"] = 0.
     chain = dict(covariance_ess=stats, constant_covariance_traces=0,
-                 heldout_covariance_loss=-1., sampling_sec=0.)
+                 heldout_covariance_loss=1., sampling_sec=0.)
     key = {"sampler": "cusp", "split": 1}
-    pair = results.save_pair(path, key, chain, chain, dis=3., baseline=-3., n_keep=10)
+    pair = results.save_pair(path, key, chain, chain, dis=3., baseline=3., n_keep=10)
     assert pair["covariance_discrepancy"] == 3.
     for update in [dict(covariance_discrepancy=-1.), dict(sample_covariance_loss=None),
+                   dict(sample_covariance_loss=-1.),
+                   dict(chains=dict(pair["chains"], ppca=dict(chain, heldout_covariance_loss=-1.))),
                    dict(chains=dict(pair["chains"], ppca=dict(chain, constant_covariance_traces=-1)))]:
         bad = dict(pair, **update)
         results.write_json(path, dict(bad, checksum=results.digest(bad)))

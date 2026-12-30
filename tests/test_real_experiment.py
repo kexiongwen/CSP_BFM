@@ -43,7 +43,7 @@ def batch(tiny, monkeypatch, tmp_path):
         ess = dict.fromkeys(results.ESS_SUMMARY_KEYS, float(len(B)))
         ess["sd"] = 0.
         return dict(covariance_ess=ess, constant_covariance_traces=0,
-                    sampling_sec=seconds, heldout_covariance_loss=-seconds), np.eye(4) * seconds
+                    sampling_sec=seconds, heldout_covariance_loss=seconds), np.eye(4) * seconds
 
     sampler = Mock(side_effect=draw)
     monkeypatch.setattr(CSP_JAX, "GS_CSP", sampler)

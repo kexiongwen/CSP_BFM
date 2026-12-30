@@ -7,31 +7,31 @@ ESS_SUMMARY_KEYS = ("min", "q25", "median", "q75", "max", "mean", "sd")
 
 
 def discrepancy(left, right):
-    """Root mean square difference over all p squared covariance entries."""
+    """Section 6.2 Dis, the full Frobenius distance between estimates divided by sqrt(p)."""
     a = np.asarray(left, dtype=np.float64)
     b = np.asarray(right, dtype=np.float64)
     if a.ndim != 2 or a.shape[0] != a.shape[1] or not a.size or b.shape != a.shape:
         raise ValueError("Expected two square covariance matrices of the same size")
     if not np.isfinite(a).all() or not np.isfinite(b).all():
         raise ValueError("Covariance estimates must be finite")
-    return float(np.linalg.norm(a - b, "fro") / len(a))
+    return float(np.linalg.norm(a - b, "fro") / np.sqrt(len(a)))
 
 
 def compute_heldout_covariance_loss(X_test, Sigma_hat) -> float:
-    """Squared Frobenius loss per covariance entry, omitting the test-only constant."""
+    """Section 6.2 loss ||Sigma_hat - S_test||_F^2 / p, with test divisor m - 1."""
     X = np.asarray(X_test, dtype=np.float64)
-    S = np.asarray(Sigma_hat, dtype=np.float64)
+    A = np.asarray(Sigma_hat, dtype=np.float64)
     if X.ndim != 2 or X.shape[0] < 2 or X.shape[1] == 0:
         raise ValueError("X_test must have at least two observations and one variable")
-    m, p = X.shape
-    if S.shape != (p, p):
-        raise ValueError(f"Expected Sigma_hat of shape {(p, p)}, got {S.shape}")
-    if not (np.isfinite(S).all() and np.isfinite(X).all()):
+    p = X.shape[1]
+    if A.shape != (p, p):
+        raise ValueError(f"Expected Sigma_hat of shape {(p, p)}, got {A.shape}")
+    if not (np.isfinite(A).all() and np.isfinite(X).all()):
         raise ValueError("X_test and Sigma_hat must be finite")
-    # tr(S @ S_test) = sum_i z_i^T S z_i / (m-1). No p-by-p test matrix needed.
-    Z = X - X.mean(axis=0)
-    cross = np.einsum("ij,ij->", Z @ S, Z) / (m - 1)
-    return float((np.einsum("ij,ij->", S, S) - 2 * cross) / (p * p))
+    # Centre at the test mean and square the difference directly to avoid cancellation.
+    S_test = np.atleast_2d(np.cov(X, rowvar=False, ddof=1))
+    residual = A - S_test
+    return float(np.einsum("ij,ij->", residual, residual) / p)
 
 
 def sample_covariance_loss(X_train, X_test):
