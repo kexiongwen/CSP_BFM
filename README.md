@@ -61,7 +61,23 @@ jupyter lab
 - [Demo 2](demos/demo2.ipynb) fits a model with sparse loadings and different noise levels across variables.
 - [PBMC3k](PBMC/PBMC.ipynb) shows an application to single-cell gene expression data.
 - [Section 6.1 simulations](simulation_studies/README.md) compare the CUSP covariance estimates from PPCA and standard normal starts.
-- [Section 6.2 TCGA-PANCAN study](data/README.md) compares PPCA and standard normal starts for CUSP on the same 50 train/test splits as SRSR and Vanilla.
+
+## Section 6.2 SHIP-TREND study
+
+The [study guide](data/README.md) explains how to reproduce the CUSP
+results for Tables 5 and 6 using 1,162 whole-blood expression probes from
+GSE36382. Each of 50 repetitions draws 120 participants without replacement
+from a pool of 400. Both PPCA and standard normal starts use the same subset.
+All repetitions share a fixed test set of 591 participants. The analysis
+centres each probe without rescaling it.
+
+Run the Section 6.2 tests on synthetic data without downloading the cohort.
+
+```bash
+python -m pytest -q data/test_ship.py tests/test_real_data.py tests/test_real_experiment.py tests/test_real_metrics.py
+```
+
+## Reference and license
 
 Based on [Legramanti, Durante and Dunson (2020)](https://doi.org/10.1093/biomet/asaa008).
 Released under the [MIT License](LICENSE).

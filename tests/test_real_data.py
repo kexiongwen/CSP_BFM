@@ -1,118 +1,82 @@
-"""TCGA-PANCAN input validation and matching with the shared SRSR_GS splits."""
+"""SHIP input failures and reproducibility checks using synthetic GEO rows only."""
 
+import gzip
 from hashlib import sha256
-from io import BytesIO
-import json
-import tarfile
 
 import numpy as np
 import pytest
 
-from data import preprocess as prep
+from data import preprocess as prep, real_experiment as study
+from data.test_ship import tiny
 
 
-def test_selection_uses_training_only_and_centres_without_scaling():
-    # Genes 0 and 2 tie for second. Gene 3 varies only in held-out rows.
-    seed = 18
-    order = np.random.default_rng(seed).permutation(5)
-    x = np.empty((5, 4))
-    x[order] = [
-        [3, 10, 9,  0],
-        [5, 16, 7,  0],
-        [7, 22, 5,  0],
-        [9, 12, 8,  1e6],
-        [8, 25, 8, -1e6],
-    ]
-    original = x.copy()
-    train, test, genes = prep._split_indices(x, seed, n_train=3, p=2)
-    np.testing.assert_array_equal(train, order[:3])
-    np.testing.assert_array_equal(test, order[3:])
-    np.testing.assert_array_equal(genes, [1, 0])
-    a = np.array([[-6, -2], [0, 0], [6, 2]], dtype="<f8")
-    b = np.array([[-4, 4], [9, 3]], dtype="<f8")
-    record = dict(split=1, train_indices=train, test_indices=test, gene_indices=genes,
-                  X_train_sha256=sha256(a).hexdigest(), X_test_sha256=sha256(b).hexdigest())
-    split = prep.reconstruct_split(x, record)
-    np.testing.assert_array_equal(split["X_train"], a)
-    np.testing.assert_array_equal(split["X_test"], b)
-    np.testing.assert_array_equal(x, original)
-    with pytest.raises(ValueError, match="X_test"):
-        prep.reconstruct_split(x, dict(record, test_indices=test[::-1]))
+def test_reject_changed_archive_before_parsing(tiny, monkeypatch):
+    monkeypatch.setattr(prep, "SERIES_SHA256", "0" * 64)
+    with pytest.raises(ValueError, match="Unexpected GEO archive"):
+        prep.read_matrix(tiny[0])
 
 
-def test_archive_members_and_sample_order(tmp_path, monkeypatch):
-    monkeypatch.setattr(prep, "N_GENES", 2)
-    monkeypatch.setattr(prep, "N_SAMPLES", 2)
-    path = tmp_path / "tiny.tar.gz"
-    data = b",gene_0,gene_1\nsample_0,1.25,4\nsample_1,3,2\n"
-    labels = b",Class\nsample_0,BRCA\nsample_1,KIRC\n"
-
-    def write(*members):
-        with tarfile.open(path, "w:gz") as tar:
-            for name, contents in members:
-                member = tarfile.TarInfo("source/" + name)
-                member.size = len(contents)
-                tar.addfile(member, BytesIO(contents))
-
-    write(("labels.csv", labels), ("data.csv", data))
-    x, samples, genes = prep.read_matrix(path)
-    np.testing.assert_array_equal(x, [[1.25, 4], [3, 2]])
-    assert x.dtype == np.float64
-    assert samples.tolist() == ["sample_0", "sample_1"]
-    assert genes.tolist() == ["gene_0", "gene_1"]
-    write(("data.csv", data), ("labels.csv", b",Class\nsample_1,KIRC\nsample_0,BRCA\n"))
-    with pytest.raises(ValueError, match="Sample IDs"):
-        prep.read_matrix(path)
-    write(("data.csv", data), ("data.csv", data), ("labels.csv", labels))
-    with pytest.raises(ValueError, match="one regular file"):
-        prep.read_matrix(path)
-    write(("data.csv", data))
-    with pytest.raises(ValueError, match="both"):
+@pytest.mark.parametrize("defect, message", [
+    ("duplicate_id", "distinct sample IDs"),
+    ("missing_probe", "Missing 1 panel"),
+    ("duplicate_probe", "Duplicate or malformed"),
+    ("short_row", "Duplicate or malformed"),
+    ("nonfinite", "Invalid SHIP-TREND matrix"),
+    ("incomplete", "Incomplete GEO"),
+])
+def test_bad_geo_records(tiny, monkeypatch, defect, message):
+    path, _ = tiny
+    with gzip.open(path, "rt") as f:
+        lines = f.readlines()
+    if defect == "duplicate_id":
+        lines[1] = lines[1].replace('"GSM1"', '"GSM0"')
+    elif defect == "missing_probe":
+        del lines[2]
+    elif defect == "duplicate_probe":
+        lines.insert(2, lines[2])
+    elif defect == "short_row":
+        lines[2] = lines[2].rsplit("\t", 1)[0] + "\n"
+    elif defect == "nonfinite":
+        lines[2] = lines[2].rsplit("\t", 1)[0] + "\tnan\n"
+    else:
+        lines.pop()
+    with gzip.open(path, "wt") as f:
+        f.writelines(lines)
+    monkeypatch.setattr(prep, "SERIES_SHA256", sha256(path.read_bytes()).hexdigest())
+    with pytest.raises(ValueError, match=message):
         prep.read_matrix(path)
 
 
-def test_reference_seeds_and_order():
-    raw = prep._REFERENCE.read_bytes()
-    assert sha256(raw).hexdigest() == prep.SPLITS_SHA256
-    ref = json.loads(raw)
-    assert ref["version"] == "tcga-pancan-splits-v1"
-    assert ref["preprocessing"] == "center_only" and ref["expression_scale"] == "as_published"
-    assert len(ref["splits"]) == prep.N_SPLITS == 50
-    for i, rec in enumerate(ref["splits"], start=1):
-        assert rec["split"] == i and rec["split_seed"] == 2024 + i
-        order = np.random.default_rng(2024 + i).permutation(801)
-        np.testing.assert_array_equal(rec["train_indices"], order[:400])
-        np.testing.assert_array_equal(rec["test_indices"], order[400:])
-        assert len(set(rec["gene_indices"])) == len(rec["gene_indices"]) == 2000
-        assert all(0 <= j < 20531 for j in rec["gene_indices"])
+def test_custom_subset_seed_and_reconstruction(tiny):
+    raw = prep.read_matrix(tiny[0])
+    manifest = prep.build_manifest(*raw, seed=481)
+    assert manifest["input_sha256"] == prep.source_hash(*raw)
+    assert manifest["geo_indices"] == prep.pool_indices().tolist()
+    for i, record in enumerate(manifest["splits"], start=1):
+        assert (record["split"], record["split_seed"]) == (i, 480 + i)
+        data = prep.reconstruct_split(*raw, record)
+        for key in ("X_train", "X_test"):
+            a = data[key]
+            assert a.dtype == np.float64 and a.flags.c_contiguous
+            assert record[key + "_sha256"] == sha256(a.astype("<f8").tobytes()).hexdigest()
+            with pytest.raises(ValueError, match="split manifest"):
+                prep.reconstruct_split(*raw, dict(record, **{key + "_sha256": "bad"}))
 
 
-def test_reject_modified_reference_and_source(tmp_path, monkeypatch):
-    ref = json.loads(prep._REFERENCE.read_text())
-    ref["splits"][-1]["gene_indices"].reverse()
-    path = tmp_path / "splits.json"
-    path.write_text(json.dumps(ref))
-    with monkeypatch.context() as m:
-        m.setattr(prep, "_REFERENCE", path)
-        with pytest.raises(ValueError, match="split reference"):
-            prep.load_study()
-    monkeypatch.setattr(prep, "read_matrix", lambda path: (np.zeros((2, 1)), [], []))
-    with pytest.raises(ValueError, match="input fingerprint"):
-        prep.load_study()
-
-
-@pytest.mark.skipif(not prep.SOURCE.exists(), reason="TCGA-PANCAN archive not installed")
-def test_all_srsr_training_and_test_fingerprints():
-    fingerprint, records, x = prep.load_study()
-    assert fingerprint == "f9c619bbc83b9ebbe3f35306f3405728d9be2ea9714d65e1540e75c439b18e94"
-    assert x.shape == (801, 20531) and x.dtype == np.float64
-    assert len(records) == 50
-    for record in records:
-        assert "X_train" not in record and "X_test" not in record
-        split = prep.reconstruct_split(x, record)
-        for key, n in (("X_train", 400), ("X_test", 401)):
-            matrix = split[key]
-            assert matrix.shape == (n, 2000) and matrix.dtype == np.float64
-            assert sha256(matrix.astype("<f8", copy=False).tobytes()).hexdigest() == record[key + "_sha256"]
-        np.testing.assert_allclose(split["X_train"].mean(axis=0), 0, atol=1e-12)
-        assert not np.allclose(split["X_train"].std(axis=0, ddof=1), 1.)
+def test_prepared_single_split_rejects_corrupt_arrays(tiny, tmp_path):
+    d = prep.preprocess(*prep.read_matrix(tiny[0]))
+    path = tmp_path / "one.npz"
+    overlap = d["test_sample_ids"].copy()
+    overlap[0] = d["train_sample_ids"][0]
+    for field, value, msg in [
+        ("X_train", d["X_train"].astype(np.float32), "precision"),
+        ("X_test", d["X_test"] + 1., "centred"),
+        ("X_train", np.full_like(d["X_train"], np.inf), "entries"),
+        ("test_sample_ids", overlap, "disjoint"),
+        ("accession", "wrong-series", "accession"),
+    ]:
+        np.savez(path, **dict(d, **{field: value}))
+        with pytest.raises(ValueError, match=msg):
+            study.load_ship_data(path)
+    with pytest.raises(ValueError, match="single split"):
+        study.run(data_path=path, split_seed=1, check_only=True)

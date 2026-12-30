@@ -15,8 +15,6 @@ PBMC/figures/**
 simulation_studies/results/
 simulation_studies/dis_star_results/
 
-# Section 6.2 local TCGA-PANCAN input and generated results
-/data/TCGA-PANCAN/*.tar.gz
-/data/TCGA-PANCAN/*.npz
-/data/results/
+# Local Section 6.2 archives (data/.gitignore covers inputs and results)
+/data/**/*.tar.gz
 /data/CSP_BFM_section62.zip
